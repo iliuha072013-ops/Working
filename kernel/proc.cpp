@@ -1441,8 +1441,9 @@ namespace {
 // wait could consume a failed spawn's status before its caller sees the error.
 // Keep the lock across each nonblocking wait so a recycled PID cannot match.
 trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread) {
-  // The observer wakes us for exits, but it does not watch for stops.
-  const int64_t poll_ns = (options & WUNTRACED) ? 50000000LL : 1000000000LL;
+  // A silent host death (e.g. SIGTERM) can leave both the observer and
+  // a wildcard waiter asleep. Keep active waits shorter than the idle scan.
+  constexpr int64_t kPollNs = 50000000;
   constexpr int64_t kExitRetryNs = 50000;
   int64_t exit_retry_ns = kExitRetryNs;
   for (;;) {
@@ -1522,9 +1523,9 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread)
     // on_exit wakes us just before the host makes the status waitable. There
     // may be no further wake until the observer polls. Retry promptly during
     // that gap, backing off if the child stalls while exiting.
-    shm::wait(&self().child_events, ev, exiting ? exit_retry_ns : poll_ns);
+    shm::wait(&self().child_events, ev, exiting ? exit_retry_ns : kPollNs);
     if (!exiting) exit_retry_ns = kExitRetryNs;
-    else if (exit_retry_ns < poll_ns) exit_retry_ns = std::min(exit_retry_ns * 2, poll_ns);
+    else if (exit_retry_ns < kPollNs) exit_retry_ns = std::min(exit_retry_ns * 2, kPollNs);
   }
 }
 }  // namespace

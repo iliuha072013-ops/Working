@@ -218,6 +218,28 @@ void blocking_wait(int32_t selector) {
   refs(baseline_refs);
 }
 
+void silent_termination() {
+  Child c = child(false, false);
+  Waiter w{};
+  w.pid = -1;
+  pthread_t th;
+  check(!pthread_create(&th, nullptr, wait_thread, &w), "wildcard waiter");
+  while (!w.entered.load(std::memory_order_acquire)) sched_yield();
+  usleep(100000);
+  // No guest exit report or observer wake. Allow ample scheduling slack
+  // over the active waiter's 50 ms fallback but less than an idle scan.
+  auto start = std::chrono::steady_clock::now();
+  check(!::kill(c.host, SIGTERM), "silent host signal");
+  check(!pthread_join(th, nullptr), "join wildcard waiter");
+  auto elapsed = std::chrono::steady_clock::now() - start;
+  close(c.go);
+  check(!w.result.err && w.result.v0 == static_cast<uint64_t>(c.pid) && w.status == SIGTERM,
+        "wildcard wait returns unreported host signal");
+  check(elapsed < std::chrono::milliseconds(750), "wildcard wait need not wait for idle scan");
+  refs(baseline_refs);
+  puts("ok blocked wildcard wait catches silent SIGTERM");
+}
+
 void killed_after_exit_report() {
   Child c = child(false, true);
   refs(baseline_refs + 2);  // inherited special and registered rights, still owned by the child
@@ -443,6 +465,7 @@ int main(int argc, char** argv) {
   if (!strcmp(group, "all") || !strcmp(group, "exit")) {
     initial_exit();
     guest_abort();
+    silent_termination();
     for (int i = 0; i < 8; ++i) killed_after_exit_report();
   }
   if (!strcmp(group, "all") || !strcmp(group, "dyld")) dyld_record();
