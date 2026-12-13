@@ -71,14 +71,16 @@ jobs:
           key: gpu2-${{ hashFiles('gpu/sources.lock', 'gpu/patches/**') }}
           restore-keys: gpu2-
 
-      # Turnip and what loads it (scripts/build-gpu.sh driver), built from the pinned Mesa and
-      # libadrenotools: kept, and not built again where neither the pins, the shim nor what writes
-      # its notices changed.
+      # Turnip and PanVK and what loads them (scripts/build-gpu.sh driver), Turnip built from
+      # the pinned Mesa and libadrenotools, PanVK the one this tree carries for ARM Mali GPUs
+      # (gpu/driver-panvk, a Mesa build over the stock kbase kernel driver): kept, and not
+      # built again where neither the pins, the shim, the driver nor what writes its notices
+      # changed.
       - uses: actions/cache@v6
         id: driver
         with:
           path: build/gpu/driver
-          key: driver-${{ hashFiles('gpu/sources.lock', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/env.sh', '.github/workflows/apk.yml') }}
+          key: driver-${{ hashFiles('gpu/sources.lock', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/env.sh', 'gpu/driver-panvk/*', '.github/workflows/apk.yml') }}
 
       # The Metal bundle is built from the same sources and this tree's gpu/bundle alone, with
       # the Xcode this file names: kept whole, and not built where nothing of that changed.
@@ -132,12 +134,15 @@ jobs:
         env:
           BUNDLE: ${{ steps.bundle.outputs.cache-hit != 'true' && 'bundle' || '' }}
         run: JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh lib $BUNDLE host
-      - name: Turnip and libadrenotools (gpu-host --driver)
+      - name: Turnip, PanVK and libadrenotools (gpu-host --driver)
         if: steps.driver.outputs.cache-hit != 'true'
         run: |
           brew install meson bison flex glslang
           python3 -m pip install --user --break-system-packages mako packaging pyyaml
-          PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH" scripts/build-gpu.sh driver
+          PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH" \
+            PANVK=gpu/driver-panvk/libvulkan_panfrost.so \
+            PANVK_NOTICES=gpu/driver-panvk/NOTICE.txt \
+            scripts/build-gpu.sh driver
 
       - name: Signing key
         env:
