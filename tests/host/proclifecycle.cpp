@@ -15,6 +15,8 @@
 // No guest signal-entry wrapper is needed by these native host threads.
 namespace idroid {
 bool test_autoreap;
+std::atomic<int> thread_error{0};
+std::atomic<int> thread_attempts{0};
 bool test_signal_pending;
 bool guest_sigchld_autoreap() { return test_autoreap; }
 bool guest_signal_has_pending(ThreadHost*) { return test_signal_pending; }
@@ -24,6 +26,8 @@ void release_process(int32_t) {}
 }
 namespace memobj { void task_gone(int) {} }
 int create_host_thread(pthread_t* th, const pthread_attr_t* attr, void* (*fn)(void*), void* arg) {
+  ++thread_attempts;
+  if (int err = thread_error.exchange(0)) return err;
   return pthread_create(th, attr, fn, arg);
 }
 }
@@ -76,13 +80,14 @@ Child reserve_child(bool pending, int parent_slot = 0) {
     proc.used = true;
     proc.pid = c.pid;
     proc.ppid = p::g->procs[parent_slot].pid;
+    proc.parent_slot = parent_slot;
     proc.pgid = p::g->procs[parent_slot].pgid;
     proc.task = c.task;
     proc.spawn_pending = pending;
   }
   return c;
 }
-Child child(bool pending, bool report_before_gate) {
+Child child(bool pending, bool report_before_gate, int report = 17 << 8, int code = 17) {
   Child c = reserve_child(pending);
   int ready[2], go[2];
   check(pipe(ready) == 0 && pipe(go) == 0, "pipes");
@@ -92,11 +97,11 @@ Child child(bool pending, bool report_before_gate) {
     close(ready[0]); close(go[1]);
     p::g_self = c.slot;
     ipc::become_task(c.task);
-    if (report_before_gate) p::on_exit(17 << 8);
+    if (report_before_gate) p::on_exit(report);
     byte(ready[1], true);
     byte(go[0], false);
-    if (!report_before_gate) p::on_exit(17 << 8);
-    _exit(17);
+    if (!report_before_gate) p::on_exit(report);
+    _exit(code);
   }
   close(ready[1]); close(go[0]);
   c.ready = ready[0]; c.go = go[1];
@@ -113,7 +118,7 @@ void publish(const Child& c) {
     shm::Hold h(p::g->lock);
     p::g->procs[c.slot].spawn_pending = false;
   }
-  shm::wake_all(&p::g->events);
+  shm::wake_all(&p::self().child_events);
 }
 void host_ended(const Child& c) {
   siginfo_t si{};
@@ -244,9 +249,69 @@ void killed_after_exit_report() {
   puts("ok exit-report/SIGKILL, observer/reaper cleanup and task-slot reuse");
 }
 
+void guest_abort() {
+  Child c = child(false, false, 6, 134);
+  byte(c.go, true); close(c.go);
+  host_ended(c);
+  p::poll_children();
+  uint32_t execs, forks;
+  bool exited;
+  int status;
+  check(p::event_state(c.pid, &execs, &forks, &exited, &status) && exited && status == 6,
+        "NOTE_EXITSTATUS preserves reported SIGABRT across host _exit(134)");
+  check(wait_guest(c.pid, 0, &status).err == 0, "reap aborted guest");
+  refs(baseline_refs);
+  puts("ok guest SIGABRT preserved across normal host exit");
+}
+
+// Run in a separate arena so the initial process really can exit first.
+void initial_exit() {
+  pid_t initial = ::fork();
+  check(initial >= 0, "standalone fork");
+  if (!initial) {
+    shm::init(); p::init_first(100); ipc::init(100);
+    Child c = reserve_child(false);
+    int ready[2];
+    check(pipe(ready) == 0, "standalone gate");
+    pid_t watcher = ::fork();
+    check(watcher >= 0, "watcher fork");
+    if (!watcher) {
+      close(ready[0]);
+      p::g_self = c.slot; ipc::become_task(c.task);
+      uint32_t name = ipc::task_port_name(0, 100), type = 0;
+      check(name && !ipc::port_type(name, &type) && (type & ipc::TYPE_SEND), "watch initial port");
+      byte(ready[1], true);
+      while (getppid() == p::g->procs[0].host_pid) usleep(1000);
+      check(p::g->procs[0].exited && !ipc::port_type(name, &type) && (type & ipc::TYPE_DEAD_NAME),
+            "dead initial task port in surviving child");
+      _exit(0);
+    }
+    close(ready[1]);
+    byte(ready[0], false);
+    p::on_exit(0);
+    _exit(0);
+  }
+  int st;
+  check(waitpid(initial, &st, 0) == initial && st == 0, "initial host exited normally");
+  // The outer test process is a subreaper and inherits the watcher.
+  check(waitpid(-1, &st, 0) > 0 && st == 0, "survivor observed dead port");
+  puts("ok standalone initial process exits before task port watcher");
+}
+
+void* start_observer(void*) {
+  check(!p::start_reaper(), "observer retry succeeds");
+  return nullptr;
+}
+
 void background_and_orphan_cleanup() {
   Child c = child(false, false);
-  p::start_reaper();
+  idroid::thread_error = EAGAIN;
+  check(p::start_reaper() == d::EAGAIN_, "observer failure is a Darwin resource error");
+  pthread_t callers[8];
+  for (auto& th : callers) check(!pthread_create(&th, nullptr, start_observer, nullptr), "observer caller");
+  for (auto th : callers) check(!pthread_join(th, nullptr), "join observer caller");
+  check(idroid::thread_attempts == 2, "one failed attempt and exactly one observer");
+  puts("ok fallible observer initialization and concurrent retry");
   byte(c.go, true); close(c.go);
   host_ended(c);
   for (int i = 0; i < 500 && ipc::pid_of_task(c.task) != -1; ++i) usleep(10000);
@@ -283,7 +348,7 @@ void background_and_orphan_cleanup() {
     shm::Hold h(p::g->lock);
     p::g->procs[parent.slot].host_pid = parent.host;
   }
-  shm::wake_all(&p::g->events);
+  shm::wake_all(&p::self().child_events);
   byte(ready[0], false); close(ready[0]);
   host_ended(parent);
   bool adopted = false;
@@ -332,7 +397,16 @@ void dyld_record() {
   uint64_t addr, size;
   check(p::dyld_info_of_pid(1, &addr, &size) && addr == 0x180001000 && size == 256, "record preserved");
   check(!p::dyld_info_of_pid(999999, &addr, &size), "unknown dyld task rejected");
-  puts("ok dyld reply capacity, legacy/full ABI and update finalization");
+  idroid::loader::Image next{};
+  next.all_image_info_addr = 0x104002000;
+  next.all_image_info_size = 192;
+  uint32_t execs = self.execs;
+  p::publish_dyld(next, true);
+  check(self.execs == execs + 1 && p::dyld_info_of_pid(1, &addr, &size) &&
+        addr == next.all_image_info_addr && size == next.all_image_info_size, "exec replaces prior record");
+  check(p::update_dyld_info(0x180003000, 256) && !p::update_dyld_info(0x180004000, 256),
+        "exec reopens dyld registration once");
+  puts("ok dyld reply capacity, legacy/full ABI, update finalization and exec replacement");
 }
 }  // namespace
 
@@ -353,8 +427,11 @@ int main(int argc, char** argv) {
     blocking_wait(-1); blocking_wait(1);
     puts("ok blocking wildcard and specific waits across publication");
   }
-  if (!strcmp(group, "all") || !strcmp(group, "exit"))
+  if (!strcmp(group, "all") || !strcmp(group, "exit")) {
+    initial_exit();
+    guest_abort();
     for (int i = 0; i < 8; ++i) killed_after_exit_report();
+  }
   if (!strcmp(group, "all") || !strcmp(group, "dyld")) dyld_record();
   if (!strcmp(group, "all") || !strcmp(group, "reap")) background_and_orphan_cleanup();
   puts("done");
