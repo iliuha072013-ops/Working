@@ -155,6 +155,35 @@ int main() {
     check(p.alloc_size == vm::kPage, "multi-plane alloc_size rounded to page");
   }
 
+  // A 420v HEVC output: PlaneSize includes borders from PlaneBase, whereas
+  // PlaneOffset identifies the first visible pixel of that plane.
+  {
+    iosurface::Props in{};
+    in.width = 640;
+    in.height = 360;
+    in.bytes_per_row = 1888;
+    in.alloc_size = 679808;
+    in.pixel_format = 0x34323076;
+    in.plane_count = 2;
+    in.planes[0] = {640, 360, 64256, 896, 451712, 1, 1, 1, 512, true};
+    in.planes[1] = {320, 180, 484096, 896, 225920, 2, 1, 1, 452608, true};
+    for (uint32_t align : {64u, 256u}) {
+      gpu::g_rows = align;
+      auto p = in;
+      check(iosurface::layout(p), "HEVC 420v with extended pixels accepted");
+      check(p.planes[0].offset == 64256 && p.planes[1].offset == 484096 &&
+            p.planes[1].size == 225920 && p.planes[1].bytes_per_row == 896 &&
+            p.alloc_size == vm::round_up(679808), "extended layout preserves visible pixels and bounds");
+    }
+    gpu::g_rows = 64;
+    auto no_base = in;
+    no_base.planes[0].has_base = no_base.planes[1].has_base = false;
+    check(!iosurface::layout(no_base), "same allocation does not fit without extended plane bases");
+    auto short_plane = in;
+    short_plane.planes[1].size = 31488 + 179 * 896 + 640 - 1;
+    check(!iosurface::layout(short_plane), "visible rows must fit the storage after extended pixels");
+  }
+
   // Raw 1D alloc_size-only surface (0x0 dimensions).
   {
     iosurface::Props p{};
@@ -385,12 +414,37 @@ int main() {
     p.planes[0] = {1170, 2097, 0, 0, 10264576, 1024, 16, 16};
     p.planes[1] = {1170, 2097, 10264576, 0, 2762752, 256, 16, 16};
     p.alloc_size = 0xc6e608;
+    iosurface::Props with_base = p;
     check(iosurface::layout(p) && p.pixel_format == 0x62336138 && p.plane_count == 2 &&
               p.planes[0].bytes_per_element == 4 && p.planes[1].bytes_per_element == 1 &&
               p.planes[0].element_width == 1 && p.planes[1].element_width == 1 &&
               p.planes[0].bytes_per_row == 4736 && p.planes[1].bytes_per_row == 1216 &&
               p.alloc_size == vm::round_up(4736ull * 2097 + 1216ull * 2097),
           "&b38 strips 16x16 tile geometry and serves linear two-plane b3a8");
+
+    // The compressed allocations are disjoint, but the alpha base is inside the
+    // expanded linear color plane. Derive new bases and offsets at either alignment.
+    constexpr uint64_t color_base = 4096, color_size = 4ull << 20;
+    with_base.planes[0] = {1170, 2097, color_base, 0, color_size, 1024, 16, 16, color_base, true};
+    with_base.planes[1].base = with_base.planes[1].offset = color_base + color_size;
+    with_base.planes[1].has_base = true;
+    with_base.alloc_size = with_base.planes[1].base + with_base.planes[1].size;
+    for (uint32_t alignment : {64u, 256u}) {
+      gpu::g_rows = alignment;
+      auto q = with_base;
+      const uint64_t color_stride = alignment == 64 ? 4736 : 4864;
+      const uint64_t alpha_stride = alignment == 64 ? 1216 : 1280;
+      check(iosurface::layout(q) && q.pixel_format == 0x62336138 &&
+                !q.planes[0].has_base && !q.planes[1].has_base &&
+                q.planes[0].base == q.planes[0].offset &&
+                q.planes[1].base == q.planes[1].offset &&
+                q.planes[0].offset == 0 && q.planes[0].bytes_per_row == color_stride &&
+                q.planes[1].offset == color_stride * 2097 &&
+                q.planes[1].bytes_per_row == alpha_stride &&
+                q.alloc_size == vm::round_up((color_stride + alpha_stride) * 2097),
+            "&b38 with explicit compressed bases lays out disjoint linear planes");
+    }
+    gpu::g_rows = 64;
   }
   {
     // Unmapped '&8v0' with an alloc too small for generic layout: method() must answer

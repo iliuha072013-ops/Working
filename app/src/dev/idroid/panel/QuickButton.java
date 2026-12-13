@@ -1,126 +1,155 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+
 package dev.idroid.panel;
 
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.graphics.drawable.Drawable;
-import android.os.Build;
+import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
 import android.view.DisplayCutout;
+import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
-import android.view.ViewGroup;
-import android.view.WindowInsets;
 import android.widget.FrameLayout;
 import android.widget.ImageButton;
+import android.widget.PopupWindow;
 
-/** Only the button takes touches. The rest of this layer lets them reach the panel. */
-final class QuickButton extends FrameLayout {
-    static final String ENABLED = "quick-actions-button";
-    private static final String RIGHT = "quick-actions-right", HEIGHT = "quick-actions-height";
-    private final SharedPreferences prefs;
-    private final ImageButton button;
-    private final int margin, slop;
-    private boolean right, tracking, dragging;
-    private float height, downX, downY;
-    private int startX, startY, x, y;
+/** A panel control: no Android overlay permission, and its touches never enter iOS. */
+final class QuickButton extends ImageButton {
+    private final FrameLayout panel;
+    // A button-sized application window, above the SurfaceView. Its position and its
+    // composited area move together; it neither takes focus nor intercepts outside touches.
+    private final PopupWindow window;
+    private final int size, margin, slop;
+    private int posX, posY;
+    private float downX, downY, fromX, fromY, dragX, dragY, heightFraction;
+    private int insetLeft, insetTop, insetRight, insetBottom;
+    private boolean active, pressing, dragging, dockRight;
 
-    QuickButton(Context context, SharedPreferences prefs, Drawable background, Runnable show) {
-        super(context);
-        this.prefs = prefs;
-        right = prefs.getBoolean(RIGHT, true);
-        height = prefs.getFloat(HEIGHT, .55f);
-        float density = getResources().getDisplayMetrics().density;
-        margin = Math.round(12 * density);
-        slop = ViewConfiguration.get(context).getScaledTouchSlop();
-        button = new ImageButton(context);
-        button.setBackground(background);
-        button.setImageResource(R.drawable.nav_assist);
-        button.setScaleType(ImageButton.ScaleType.CENTER);
-        button.setContentDescription(context.getString(R.string.nav_title));
-        button.setOnClickListener(v -> show.run());
-        button.setOnTouchListener(this::touch);
-        int size = Math.round(48 * density);
-        addView(button, size, size);
+    private final SharedPreferences.OnSharedPreferenceChangeListener visibilityListener = (prefs, key) -> {
+        if (PanelSettings.isButtonVisibility(key)) place();
+    };
+
+    QuickButton(FrameLayout panel, OnClickListener click) {
+        super(panel.getContext());
+        this.panel = panel;
+        Context c = getContext();
+        float dp = getResources().getDisplayMetrics().density;
+        size = Math.round(48 * dp);
+        margin = Math.round(12 * dp);
+        slop = ViewConfiguration.get(c).getScaledTouchSlop();
+        SharedPreferences prefs = PanelSettings.prefs(c);
+        dockRight = PanelSettings.buttonOnRight(prefs);
+        heightFraction = PanelSettings.buttonHeight(prefs);
+        setBackgroundColor(Color.TRANSPARENT);
+        setImageResource(R.drawable.quick_button);
+        setPadding(0, 0, 0, 0);
+        setContentDescription(c.getString(R.string.quick_actions));
+        setOnClickListener(click);
+        window = new PopupWindow(this, size, size, false);
+        window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        window.setInputMethodMode(PopupWindow.INPUT_METHOD_NOT_NEEDED);
+        window.setAnimationStyle(0);
+        if (android.os.Build.VERSION.SDK_INT >= 29) window.setIsLaidOutInScreen(true);
+        panel.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(View v) {
+                prefs.registerOnSharedPreferenceChangeListener(visibilityListener);
+                panel.post(QuickButton.this::place);
+            }
+            @Override public void onViewDetachedFromWindow(View v) {
+                prefs.unregisterOnSharedPreferenceChangeListener(visibilityListener);
+                cancelTouch();
+                window.dismiss();
+            }
+        });
+        panel.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob) -> place());
+        panel.setOnApplyWindowInsetsListener((v, insets) -> {
+            int l = insets.getSystemWindowInsetLeft(), t = insets.getSystemWindowInsetTop();
+            int r = insets.getSystemWindowInsetRight(), b = insets.getSystemWindowInsetBottom();
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                DisplayCutout cut = insets.getDisplayCutout();
+                if (cut != null) {
+                    l = Math.max(l, cut.getSafeInsetLeft()); t = Math.max(t, cut.getSafeInsetTop());
+                    r = Math.max(r, cut.getSafeInsetRight()); b = Math.max(b, cut.getSafeInsetBottom());
+                }
+            }
+            if (l != insetLeft || t != insetTop || r != insetRight || b != insetBottom) {
+                insetLeft = l; insetTop = t; insetRight = r; insetBottom = b;
+                place();
+            }
+            return insets;
+        });
     }
 
-    void attach(ViewGroup parent) {
-        // 和 iPad 缩放按钮一样，第一指所在的视图接收整组手势，防止第二指抢走触摸。
-        parent.setMotionEventSplittingEnabled(false);
-        setMotionEventSplittingEnabled(false);
-        int fill = ViewGroup.LayoutParams.MATCH_PARENT;
-        parent.addView(this, fill, fill);
+    private int minX() { return insetLeft + margin; }
+    private int minY() { return insetTop + margin; }
+    private int maxX(int w) { return Math.max(minX(), w - insetRight - size - margin); }
+    private int maxY(int h) { return Math.max(minY(), h - insetBottom - size - margin); }
+    private static int clamp(float pos, int min, int max) { return Math.max(min, Math.min(max, Math.round(pos))); }
+
+    void setActive(boolean active) {
+        this.active = active;
+        place();
     }
 
-    @SuppressWarnings("deprecation")
-    @Override public WindowInsets onApplyWindowInsets(WindowInsets insets) {
-        int l = insets.getStableInsetLeft(), t = insets.getStableInsetTop();
-        int r = insets.getStableInsetRight(), b = insets.getStableInsetBottom();
-        DisplayCutout cut = Build.VERSION.SDK_INT >= 28 ? insets.getDisplayCutout() : null;
-        if (cut != null) {
-            l = Math.max(l, cut.getSafeInsetLeft());
-            t = Math.max(t, cut.getSafeInsetTop());
-            r = Math.max(r, cut.getSafeInsetRight());
-            b = Math.max(b, cut.getSafeInsetBottom());
-        }
-        if (Build.VERSION.SDK_INT >= 29) {
-            l = Math.max(l, insets.getSystemGestureInsets().left);
-            r = Math.max(r, insets.getSystemGestureInsets().right);
-        }
-        setPadding(l + margin, t + margin, r + margin, b + margin);
-        return insets;
+    private void cancelTouch() {
+        pressing = dragging = false;
     }
 
-    private int travelX() { return Math.max(0, getWidth() - getPaddingLeft() - getPaddingRight() - button.getMeasuredWidth()); }
-    private int travelY() { return Math.max(0, getHeight() - getPaddingTop() - getPaddingBottom() - button.getMeasuredHeight()); }
-
-    @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
-        int left = getPaddingLeft() + (dragging ? Math.min(x, travelX()) : right ? travelX() : 0);
-        int top = getPaddingTop() + (dragging ? Math.min(y, travelY()) : Math.round(height * travelY()));
-        button.layout(left, top, left + button.getMeasuredWidth(), top + button.getMeasuredHeight());
+    private void place() {
+        if (!active || !PanelSettings.showButton(PanelSettings.prefs(getContext()))) {
+            cancelTouch();
+            window.dismiss();
+            return;
+        }
+        if (!panel.isAttachedToWindow() || panel.getWidth() == 0 || panel.getHeight() == 0) return;
+        int w = panel.getWidth(), h = panel.getHeight();
+        posX = dragging ? clamp(dragX, minX(), maxX(w)) : dockRight ? maxX(w) : minX();
+        posY = clamp(dragging ? dragY : minY() + heightFraction * (maxY(h) - minY()), minY(), maxY(h));
+        if (window.isShowing()) window.update(posX, posY, -1, -1);
+        else window.showAtLocation(panel, Gravity.TOP | Gravity.LEFT, posX, posY);
     }
 
-    @Override public void onVisibilityAggregated(boolean visible) {
-        super.onVisibilityAggregated(visible);
-        if (visible) requestApplyInsets();
-        else tracking = dragging = false;
-    }
-
-    private boolean touch(View v, MotionEvent event) {
-        int action = event.getActionMasked();
-        if (action == MotionEvent.ACTION_DOWN) {
-            tracking = true;
-            dragging = false;
-            downX = event.getRawX();
-            downY = event.getRawY();
-            startX = v.getLeft() - getPaddingLeft();
-            startY = v.getTop() - getPaddingTop();
-            return true;
+    @Override public boolean onTouchEvent(MotionEvent e) {
+        if (!active || !isEnabled()) return true;
+        float x = e.getRawX(), y = e.getRawY();
+        switch (e.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                downX = x; downY = y; fromX = posX; fromY = posY; dragging = false;
+                pressing = true;
+                break;
+            case MotionEvent.ACTION_MOVE:
+                if (pressing && Math.hypot(x - downX, y - downY) > slop) {
+                    pressing = false;
+                    dragging = true;
+                }
+                if (dragging) {
+                    dragX = fromX + x - downX; dragY = fromY + y - downY;
+                    place();
+                }
+                break;
+            case MotionEvent.ACTION_UP:
+                if (!dragging) {
+                    if (pressing) performClick();
+                    pressing = false;
+                    break;
+                }
+                int maxX = maxX(panel.getWidth()), maxY = maxY(panel.getHeight());
+                dockRight = clamp(fromX + x - downX, minX(), maxX) >= (minX() + maxX) / 2f;
+                if (maxY > minY()) heightFraction = (clamp(fromY + y - downY, minY(), maxY) - minY()) / (float)(maxY - minY());
+                PanelSettings.prefs(getContext()).edit().remove("button-x").putBoolean("button-right", dockRight)
+                        .putFloat("button-height", heightFraction).apply();
+                // Fall through: lay out the button at its saved edge and height.
+            case MotionEvent.ACTION_CANCEL:
+            case MotionEvent.ACTION_POINTER_DOWN:
+                cancelTouch();
+                place();
+                break;
+            default: break;
         }
-        if (!tracking) return true;
-        if (action != MotionEvent.ACTION_MOVE && action != MotionEvent.ACTION_UP) {
-            // A second finger or Android cancelling the gesture restores the last dock.
-            tracking = dragging = false;
-            requestLayout();
-            return true;
-        }
-        float dx = event.getRawX() - downX, dy = event.getRawY() - downY;
-        if (dx * dx + dy * dy > slop * slop) dragging = true;
-        if (action == MotionEvent.ACTION_UP) tracking = false;
-        if (!dragging) {
-            if (!tracking) v.performClick();
-            return true;
-        }
-        x = Math.max(0, Math.min(travelX(), startX + Math.round(dx)));
-        y = Math.max(0, Math.min(travelY(), startY + Math.round(dy)));
-        if (!tracking) {
-            // 只保存停靠侧和相对高度，旋转屏幕或改变分屏大小时重新定位。
-            dragging = false;
-            if (travelX() > 0) right = x >= travelX() / 2f;
-            if (travelY() > 0) height = (float)y / travelY();
-            prefs.edit().putBoolean(RIGHT, right).putFloat(HEIGHT, height).apply();
-        }
-        requestLayout();
         return true;
     }
+
+    @Override public boolean performClick() { return super.performClick(); }
 }

@@ -27,6 +27,7 @@
 #include <string_view>
 #include <vector>
 
+#include "bsd_aio.h"
 #include "commpage.h"
 #include "darwin.h"
 #include "gen/trap_names.inc"
@@ -761,9 +762,12 @@ int lo_convert(int fd, uint32_t port) {
   g_has_loopback = true;
   aliases.insert(aliases.begin(), fd);
   for (size_t i = 0; i < aliases.size(); ++i) {
+    // Serialize the final identity check and replacement with a guest close
+    // and new AIO submission on a reused descriptor number.
+    bsd_aio::FdMutation aio_fd(aliases[i]);
     int flags = fcntl(aliases[i], F_GETFD);
     struct stat current{};
-    bool same = flags >= 0 && !fstat(aliases[i], &current) &&
+    bool same = flags >= 0 && !fstat(aliases[i], &current) && S_ISSOCK(current.st_mode) &&
                 current.st_dev == old.st_dev && current.st_ino == old.st_ino;
     if (!same || dup3(s, aliases[i], (flags & FD_CLOEXEC) ? O_CLOEXEC : 0) < 0) {
       if (i) continue;  // an alias closed meanwhile
@@ -1523,7 +1527,7 @@ Sys necp_action(const uint64_t* a) {
       char name[24];
       uint32_t index, generation, type, delegate, flags, mtu;
     };
-    static_assert(sizeof(Interface) == 48);
+    static_assert(sizeof(Interface) == 48 && offsetof(Interface, type) == 32);
     if (a[3] != 4 || size < sizeof(Interface)) return Sys::fail(d::EINVAL_);
     uint32_t req_index = 0;
     memcpy(&req_index, id, sizeof req_index);

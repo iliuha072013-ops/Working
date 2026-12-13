@@ -32,6 +32,30 @@ final class Kernel {
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
     private static final Object bootLock = new Object();  // a boot beginning and a watcher reporting do not cross
 
+    // Published together, only by a boot this Android process launched.
+    private static volatile Rendering rendering;
+
+    static final class Rendering {
+        final File home;
+        final Process guest;
+        final Gpu.Start start;
+        final boolean fellBack;
+
+        Rendering(File home, Process guest, Gpu.Start start, RenderMode requested) {
+            this.home = home;
+            this.guest = guest;
+            this.start = start;
+            this.fellBack = start.actual == RenderMode.CPU
+                    && (requested == RenderMode.SYSTEM || requested == RenderMode.TURNIP);
+        }
+    }
+
+    static Rendering activeRendering(File home) {
+        Rendering value = rendering;
+        return value != null && home.equals(value.home) && value.guest.isAlive()
+                && (value.start.host == null || value.start.host.isAlive()) ? value : null;
+    }
+
     enum State { NO_FIRMWARE, RUNNING, FAILED }
 
     private Kernel() { }
@@ -46,8 +70,20 @@ final class Kernel {
         return new File(home(c), "root/sbin/launchd").exists();
     }
 
-    /** Boots iOS unless it is running already (from this or an earlier app process). */
+    /** Boot and retain the guest even if the activity leaves for Settings during the probe. */
     static synchronized State boot(Context c) {
+        State result = GuestPower.state(c) == GuestPower.ON ? bootGuest(c) : State.FAILED;
+        // Under the same lock as shutdown and switchTo: never let a stale panel callback
+        // start a service for a different boot, or override a pending host power-off.
+        if (result == State.RUNNING && GuestPower.state(c) == GuestPower.ON)
+            BackgroundService.start(c);
+        else
+            BackgroundService.stop();
+        return result;
+    }
+
+    /** Boots iOS unless it is running already (from this or an earlier app process). */
+    private static State bootGuest(Context c) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) return State.RUNNING;
         ExitReport.finish();
@@ -61,6 +97,7 @@ final class Kernel {
         BootStats boot = new BootStats(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames());
         stats = boot;
         File home = home(c);
+        rendering = null;
         java.util.List<String> extra = lines(new File(home, "ikernel.args"));
         Integer override = overridePort(extra);
         int port = override != null ? override : freePorts();
@@ -100,9 +137,10 @@ final class Kernel {
             cmd.add("--touch-rotate");
             cmd.add("0");
         }
-        java.util.List<String> gpu = Gpu.start(c, home, display);
-        cmd.addAll(gpu);
-        if (gpu.isEmpty()) {
+        RenderMode requested = PanelSettings.renderMode(c, home);
+        Gpu.Start gpu = Gpu.start(c, home, requested, display);
+        cmd.addAll(gpu.args);
+        if (gpu.actual == RenderMode.CPU) {
             // Drawn on the CPU there are no GPU options, --refresh included: Settings' refresh
             // rate is passed here, so that it holds for either way of drawing.
             int limited = Gpu.limitedRate(c);
@@ -111,7 +149,7 @@ final class Kernel {
                 cmd.add(String.valueOf(limited));
             }
         }
-        if (device.ios() && gpu.isEmpty()) {
+        if (device.ios() && gpu.actual == RenderMode.CPU) {
             // Drawn on the CPU, going Home from an app can abort backboardd ("found !=
             // slist->end ()", push_surface, ogl-context.cpp, under
             // CA::OGL::AsynchronousNode::retain_surface), and SpringBoard starts again. It
@@ -149,8 +187,11 @@ final class Kernel {
             ExitReport.watch(c, process);
             panelPort = port;
             savePort(c, port);
+            // Custom GPU arguments can point at another host or recorded device.
+            if (!extra.contains("--gpu") && !extra.contains("--gpu-record") && !extra.contains("--panel-port"))
+                rendering = new Rendering(home, process, gpu, requested);
             Log.i(TAG, "booted: " + ikernel);
-            watchEnd(c.getApplicationContext(), process, ended, thisBoot);
+            watchEnd(c.getApplicationContext(), device, process, ended, thisBoot);
             return State.RUNNING;
         } catch (IOException e) {
             return launchFailed(c, boot, "cannot start ikernel", e);
@@ -256,37 +297,23 @@ final class Kernel {
      * Makes the app another device: the one that runs is powered off and the choice is kept,
      * both under boot's lock, so a boot asked for meanwhile (an activity that came back while
      * the switch ran) waits and then starts the new device, never the old one again, and
-     * never takes the old one's last moments for the new one running.
+     * never takes the old one's last moments for the new one running. False, and the app stays
+     * this device, while the old one's panel link is still served after the wait.
      */
-    static synchronized void switchTo(Context c, Device d) {
+    static synchronized boolean switchTo(Context c, Device d) {
         if (process == null) panelPort = savedPort(c);
-        BackgroundService.stop();
-        ExitReport.finish();
-        killAll();
-        stats = null;
-        process = null;
-        // The processes are ending, not ended: until the old system's panel link is gone a
-        // boot would take it for a running system of the new device and start nothing.
-        long deadline = android.os.SystemClock.uptimeMillis() + PANEL_GONE_MS;
-        while (panelAnswers() && android.os.SystemClock.uptimeMillis() < deadline)
-            android.os.SystemClock.sleep(50);
+        if (!shutdown()) return false;
         Device.select(c, d);
+        return true;
     }
 
-    /** Finish a requested restart even if its activity goes away while the guest stops. */
-    static synchronized void restartPhone(Context c) {
-        if (Device.current(c) != Device.PHONE || !hasFirmware(c)) return;
-        switchTo(c, Device.PHONE);
-        boot(c);
-    }
-
-    /** What the activity on screen does when iOS ends itself (MainActivity). */
+    /** Refresh or close the activity after a guest-initiated restart or halt. */
     interface EndListener {
-        /** Called on no particular thread; the system is off and, for a restart, not yet booted. */
-        void onEnd(boolean restart);
+        /** Called on the watcher thread; ignore the event if a newer boot has started. */
+        void onEnd(Device device, boolean restart, int generation);
     }
 
-    /** The activity on screen's, or null: then a restart boots here, and the next start shows it. */
+    /** The activity's listener, or null when no activity needs its links refreshed. */
     static volatile EndListener onEnd;
 
     /** launchd's exit status after reboot() (kernel/bsd_misc.cpp), when ikernel.reboot is missing. */
@@ -296,13 +323,10 @@ final class Kernel {
      * iOS's shut down and restart (tiann/iDroid#264): launchd ends them with reboot(), which
      * ikernel answers by writing ikernel.reboot beside the root ("halt" or "restart"), and
      * ending launchd's process with status 'H' or 'R'. If the boot that started `p` is still
-     * the latest, under the lock a boot and a watcher's report share, its end is taken as
-     * intended: the marker is consumed, the boot's generation moves on (so the boot watcher
-     * does not report it as a failure), and the system is shut down. Then the activity on
-     * screen is told (onEnd): it closes for a shut down, and boots again and recreates its
-     * links (new ports) for a restart.
+     * the latest, consume its marker and invalidate its failure watcher. Serialize cleanup
+     * and any reboot with boot and switchTo so a stale watcher cannot stop a newer device.
      */
-    private static void watchEnd(Context c, Process p, File ended, int boot) {
+    private static void watchEnd(Context c, Device device, Process p, File ended, int boot) {
         Thread t = new Thread(() -> {
             try {
                 p.waitFor();
@@ -310,40 +334,63 @@ final class Kernel {
                 return;
             }
             boolean restart;
-            synchronized (bootLock) {
-                if (boot != generation) return;  // a later boot owns the marker and the screen
-                String how = null;
-                try {
-                    how = new String(java.nio.file.Files.readAllBytes(ended.toPath()),
-                            java.nio.charset.StandardCharsets.US_ASCII).trim();
-                } catch (IOException e) {
-                    // none: the status says it, or the system ended otherwise
+            int eventGeneration;
+            synchronized (Kernel.class) {
+                synchronized (bootLock) {
+                    if (boot != generation || process != p || Device.current(c) != device) return;
+                    String how = null;
+                    try {
+                        how = new String(java.nio.file.Files.readAllBytes(ended.toPath()),
+                                java.nio.charset.StandardCharsets.US_ASCII).trim();
+                    } catch (IOException e) {
+                        // none: the status says it, or the system ended otherwise
+                    }
+                    ended.delete();
+                    int status = p.exitValue();
+                    if ("restart".equals(how) || (how == null && status == RESTART_STATUS)) restart = true;
+                    else if ("halt".equals(how) || (how == null && status == HALT_STATUS)) restart = false;
+                    else {
+                        // The activity may be stopped and have no UI boot watcher.
+                        BackgroundService.stop();
+                        return;
+                    }
+                    ++generation;  // this boot's end is no failure
                 }
-                ended.delete();
-                int status = p.exitValue();
-                if ("restart".equals(how) || (how == null && status == RESTART_STATUS)) restart = true;
-                else if ("halt".equals(how) || (how == null && status == HALT_STATUS)) restart = false;
-                else return;  // killed, crashed, or stopped by the app: the boot watcher's to report
-                ++generation;  // this boot's end is no failure
                 Log.i(TAG, "iOS ended itself: " + (restart ? "restart" : "shut down"));
+                boolean stopped = shutdown();
+                if (!GuestPower.guestEnded(c, device, restart, stopped)) return;
+                if (restart) boot(c);
+                eventGeneration = generation;
             }
-            shutdown();
             EndListener l = onEnd;
-            if (l != null) l.onEnd(restart);
-            else if (restart) boot(c);
+            if (l != null) l.onEnd(device, restart, eventGeneration);
         }, "ikernel-end");
         t.setDaemon(true);
         t.start();
     }
 
-    /** Powers the phone off: ends every guest process. */
-    static synchronized void shutdown() {
+    /**
+     * Powers the phone off and says whether the old panel link is gone. Until then a boot
+     * could take the old link for a running system and start nothing.
+     */
+    static synchronized boolean shutdown() {
         BackgroundService.stop();
         ExitReport.finish();
         TorchLink.turnOff();
         killAll();
         stats = null;
         process = null;
+        rendering = null;
+        long deadline = android.os.SystemClock.uptimeMillis() + PANEL_GONE_MS;
+        while (panelAnswers() && android.os.SystemClock.uptimeMillis() < deadline)
+            android.os.SystemClock.sleep(50);
+        return !panelAnswers();
+    }
+
+    /** Finish a requested restart even if its activity goes away while the guest stops. */
+    static synchronized void restartPhone(Context c) {
+        if (Device.current(c) != Device.PHONE || GuestPower.state(c) != GuestPower.ON || !hasFirmware(c)) return;
+        if (switchTo(c, Device.PHONE)) boot(c);
     }
 
     /**
