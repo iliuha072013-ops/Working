@@ -16,6 +16,7 @@
 #include <sys/prctl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -1386,9 +1387,12 @@ namespace {
 // wait could consume a failed spawn's status before its caller sees the error.
 // Keep the lock across each nonblocking wait so a recycled PID cannot match.
 trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread) {
+  constexpr int64_t kPollNs = 50000000;
+  constexpr int64_t kExitRetryNs = 50000;
+  int64_t exit_retry_ns = kExitRetryNs;
   for (;;) {
     uint32_t ev = g->events.load(std::memory_order_acquire);
-    bool live = false;
+    bool live = false, exiting = false;
     int task = -1;
     int32_t pid = 0;
     pid_t host = 0;
@@ -1414,6 +1418,7 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread)
         }
         if (!host) {
           live = true;
+          exiting |= p.exit_reported;
           continue;
         }
         pid = p.pid;
@@ -1436,7 +1441,12 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread)
     if (!live) return trap::Sys::fail(d::ECHILD_);
     if (options & WNOHANG) return trap::Sys::ok(0);
     if (guest_signal_has_pending(thread)) return trap::Sys::fail(d::EINTR_);
-    shm::wait(&g->events, ev, 50000000LL);
+    // on_exit wakes us just before the host makes the status waitable. There
+    // may be no further wake until the observer polls. Retry promptly during
+    // that gap, backing off if the child stalls while exiting.
+    shm::wait(&g->events, ev, exiting ? exit_retry_ns : kPollNs);
+    if (!exiting) exit_retry_ns = kExitRetryNs;
+    else if (exit_retry_ns < kPollNs) exit_retry_ns = std::min(exit_retry_ns * 2, kPollNs);
   }
 }
 }  // namespace
