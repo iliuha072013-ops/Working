@@ -177,6 +177,7 @@
     <string name="settings_cap60_off">Draws as fast as this screen refreshes, up to %1$d Hz</string>
     <string name="settings_turnip_mode">Turnip GPU Mode</string>
     <string name="settings_turnip_detail">%1$s</string>
+    <string name="settings_turnip_a840">Adreno 840 (UBWC for private images)</string>
     <string name="settings_turnip_safe">Safe (No UBWC)</string>
     <string name="settings_turnip_ubwc_hint">UBWC On + Flag Hint</string>
     <string name="settings_turnip_ubwc">UBWC On</string>
