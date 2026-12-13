@@ -10,7 +10,7 @@
 #   scripts/test-guest.sh [test...]
 #   scripts/test-guest.sh hidkeyboard hidmouse hidgamepad   # isolated panels; leave a booted system running
 cd "$(dirname "$0")/.."
-TESTS="${*:-foundation installtxn spawn fork xpcreply xpcburst manyports portsets surfacetiles bigdir volattr pwritev setattrlist clone mementry mainpanel panelpower workloops workloop_sync bootfixes fileport killed mincore persona settid isa portchurn devid workgroup remapshare vmcopy sendonce machnotify rwlock condtarget semshare surfaceport network kqclear hidmotion hidkeyboard hidmouse hidgamepad timebase itimer torch quickactions}"
+TESTS="${*:-foundation installtxn spawn fork xpcreply xpcburst manyports portsets surfacetiles bigdir volattr pwritev setattrlist clone mementry mainpanel panelpower workloops workloop_sync bootfixes fileport killed mincore persona settid isa portchurn devid workgroup remapshare vmcopy sendonce machnotify rwlock condtarget semshare surfaceport network kqclear hidmotion hidkeyboard hidmouse hidgamepad timebase itimer torch quickactions csreplace}"
 # Android SELinux can deny the shell user pathname Unix sockets. The app and
 # local targets run this by default. A shell with permission can request it explicitly.
 if [ -z "$*" ] && [ "${IDROID_TARGET:-shell}" != shell ]; then TESTS="$TESTS loopdgram"; fi
