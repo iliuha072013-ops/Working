@@ -56,6 +56,14 @@ final class Gpu {
      * as Qualcomm's for the Adreno 740 is (no shaderInt64).
      */
     static final String TURNIP = "libvulkan_freedreno.so";
+    /**
+     * Mesa's PanVK over Arm's kbase driver (scripts/build-gpu.sh driver;
+     * docs/gpu/mali-g610-panvk.md), where the package carries it: the driver the loader shim
+     * takes in Turnip's place on a device with a Mali's kbase node (gpu/host/vulkan_shim.c), as
+     * the Mali-G610's r32p1 driver, Vulkan 1.1, is below the floor. The host's options and record
+     * are Turnip's.
+     */
+    static final String PANVK = "libvulkan_panfrost.so";
     private static final String SHIM = "libidroid_vulkan.so";
     /** Beside the root: the driver the last host that took a device had, "turnip" or "system". */
     private static final String DRIVER = "gpu-driver";
@@ -211,14 +219,14 @@ final class Gpu {
     }
 
     /**
-     * The drivers to try, in order: false for the device's own, true for Turnip. Turnip only
-     * where the package carries it; first if it worked last or macOS lost the system GPU early, with
-     * this package and this system (`home`'s record, stamped: an update of either can change
-     * which driver takes the device, the device's own first again then; none given: the device's
-     * own first).
+     * The drivers to try, in order: false for the device's own, true for the package's (Turnip,
+     * or PanVK on a Mali: gpu/host/vulkan_shim.c). The package's only where it carries one; first
+     * if it worked last or macOS lost the system GPU early, with this package and this system
+     * (`home`'s record, stamped: an update of either can change which driver takes the device,
+     * the device's own first again then; none given: the device's own first).
      */
     private static List<Boolean> drivers(Context c, File home) {
-        boolean carried = carriesTurnip(c);
+        boolean carried = carriesDriver(c);
         boolean preferTurnip = carried && home != null && preferTurnip(home, stamp(c), Device.current(c));
         List<Boolean> order = new ArrayList<>();
         order.add(preferTurnip);
@@ -238,6 +246,13 @@ final class Gpu {
     static boolean carriesTurnip(Context c) {
         File libs = new File(c.getApplicationInfo().nativeLibraryDir);
         return new File(libs, TURNIP).exists() && new File(libs, SHIM).exists();
+    }
+
+    /** Whether the package carries a driver of its own (Turnip or PanVK) and the shim for it. */
+    static boolean carriesDriver(Context c) {
+        File libs = new File(c.getApplicationInfo().nativeLibraryDir);
+        return (new File(libs, TURNIP).exists() || new File(libs, PANVK).exists())
+                && new File(libs, SHIM).exists();
     }
 
     /**
