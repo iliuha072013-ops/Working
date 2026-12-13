@@ -30,7 +30,7 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
 // execve.
 [[noreturn]] void exec_image(const char* path, const char* const* argv, const char* const* envp);
 
-// The guest process is ending (exit or a fatal signal): release its kernel objects.
+// Reports exit; the parent releases kernel objects after confirming host process death.
 void on_exit(int status);
 
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a);

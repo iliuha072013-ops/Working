@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Exercise the real process/IPC tables with Linux children, without an iOS firmware.
+// Including the implementations lets this test hold publication at deterministic points;
+// discarded guest-entry paths are removed by --gc-sections (scripts/test-host.sh).
+#include <pthread.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "../../kernel/proc.cpp"
+#include "../../kernel/ipc.cpp"
+
+// No guest signal-entry wrapper is needed by these native host threads.
+namespace idroid {
+bool test_autoreap;
+bool test_signal_pending;
+bool guest_sigchld_autoreap() { return test_autoreap; }
+bool guest_signal_has_pending(ThreadHost*) { return test_signal_pending; }
+namespace torch {
+void on_process_exit() {}
+void release_process(int32_t) {}
+}
+namespace memobj { void task_gone(int) {} }
+int create_host_thread(pthread_t* th, const pthread_attr_t* attr, void* (*fn)(void*), void* arg) {
+  return pthread_create(th, attr, fn, arg);
+}
+}
+
+// These resource kinds are not used here. Fail if a teardown unexpectedly reaches one.
+namespace idroid::iosurface { void port_gone(uint32_t) { fatal("unexpected IOSurface"); } }
+namespace idroid::memobj { void port_gone(uint64_t) { fatal("unexpected memory entry"); } }
+namespace idroid::gpu { void event_port_gone(uint64_t) { fatal("unexpected GPU event"); } }
+
+namespace {
+namespace p = idroid::proc;
+namespace ipc = idroid::ipc;
+namespace shm = idroid::shm;
+namespace d = idroid::darwin;
+using idroid::trap::Sys;
+
+void check(bool ok, const char* why) {
+  if (!ok) idroid::fatal("FAILED: %s", why);
+}
+void byte(int fd, bool write_it) {
+  char b = 1;
+  ssize_t n;
+  do { n = write_it ? ::write(fd, &b, 1) : ::read(fd, &b, 1); } while (n < 0 && errno == EINTR);
+  check(n == 1, "pipe handshake");
+}
+Sys wait_guest(int32_t pid, int options, int* status) {
+  idroid::trap::Ctx ctx{};
+  uint64_t args[4] = {static_cast<uint64_t>(pid), reinterpret_cast<uint64_t>(status),
+                      static_cast<uint64_t>(options), 0};
+  return p::wait4(ctx, args);
+}
+
+uint32_t retained_port;
+int32_t baseline_refs;
+struct Child { int slot, task; int32_t pid; pid_t host; int ready, go; };
+
+Child reserve_child(bool pending, int parent_slot = 0) {
+  Child c{};
+  {
+    shm::Hold h(p::g->lock);
+    c.slot = -1;
+    for (int i = 1; i < p::kMaxProcs; ++i)
+      if (!p::g->procs[i].used) { c.slot = i; break; }
+    check(c.slot >= 0, "free process slot");
+    c.pid = p::g->next_pid++;
+    c.task = ipc::task_create_for_spawn(c.pid, p::g->procs[parent_slot].task);
+    check(c.task >= 0, "new IPC task");
+    auto& proc = p::g->procs[c.slot];
+    memset(static_cast<void*>(&proc), 0, sizeof proc);
+    proc.used = true;
+    proc.pid = c.pid;
+    proc.ppid = p::g->procs[parent_slot].pid;
+    proc.pgid = p::g->procs[parent_slot].pgid;
+    proc.task = c.task;
+    proc.spawn_pending = pending;
+  }
+  return c;
+}
+Child child(bool pending, bool report_before_gate) {
+  Child c = reserve_child(pending);
+  int ready[2], go[2];
+  check(pipe(ready) == 0 && pipe(go) == 0, "pipes");
+  c.host = ::fork();
+  check(c.host >= 0, "fork host child");
+  if (c.host == 0) {
+    close(ready[0]); close(go[1]);
+    p::g_self = c.slot;
+    ipc::become_task(c.task);
+    if (report_before_gate) p::on_exit(17 << 8);
+    byte(ready[1], true);
+    byte(go[0], false);
+    if (!report_before_gate) p::on_exit(17 << 8);
+    _exit(17);
+  }
+  close(ready[1]); close(go[0]);
+  c.ready = ready[0]; c.go = go[1];
+  {
+    shm::Hold h(p::g->lock);
+    p::g->procs[c.slot].host_pid = c.host;
+  }
+  byte(c.ready, false);
+  close(c.ready);
+  return c;
+}
+void publish(const Child& c) {
+  {
+    shm::Hold h(p::g->lock);
+    p::g->procs[c.slot].spawn_pending = false;
+  }
+  shm::wake_all(&p::g->events);
+}
+void host_ended(const Child& c) {
+  siginfo_t si{};
+  int r;
+  do { r = waitid(P_PID, c.host, &si, WEXITED | WNOWAIT); } while (r < 0 && errno == EINTR);
+  check(r == 0 && si.si_pid == c.host, "host exit without consuming status");
+}
+void refs(int32_t expected) {
+  ipc::IpcHold h;
+  check(ipc::g->ports[retained_port].srights == expected, "another task's send rights preserved");
+}
+
+void pending_waits() {
+  Child c = child(true, false);
+  int status = 0x123456;
+  for (int32_t pid : {-1, c.pid}) {
+    Sys r = wait_guest(pid, WNOHANG, &status);
+    check(r.err == 0 && r.v0 == 0 && status == 0x123456, "pending child is not ECHILD or reaped");
+  }
+  {
+    shm::Hold h(p::g->lock);
+    p::g->procs[c.slot].host_pid = 0;
+  }
+  check(wait_guest(-1, WNOHANG, &status).err == 0, "child before host PID publication exists");
+  check(p::poll_children(), "pending publication keeps process watcher polling");
+  {
+    shm::Hold h(p::g->lock);
+    p::g->procs[c.slot].host_pid = c.host;
+  }
+  // Even a host zombie's status belongs to the spawning thread until publication.
+  byte(c.go, true); close(c.go);
+  host_ended(c);
+  Sys pending = wait_guest(-1, WNOHANG, &status);
+  check(pending.err == 0 && pending.v0 == 0, "pending zombie not consumed");
+  check(p::poll_children(), "pending zombie remains owned by spawn");
+  check(ipc::pid_of_task(c.task) == c.pid, "pending task not destroyed by observer");
+  publish(c);
+  Sys r = wait_guest(-1, 0, &status);
+  check(r.err == 0 && r.v0 == static_cast<uint64_t>(c.pid) && status == (17 << 8), "published child reaped");
+  refs(baseline_refs);
+  check(wait_guest(-1, WNOHANG, &status).err == d::ECHILD_, "no children means ECHILD");
+  puts("ok pending publication, wildcard/specific WNOHANG and host-PID publication");
+}
+
+void pending_autoreap() {
+  Child held = child(true, false);
+  Child other = child(false, false);
+  {
+    shm::Hold h(p::g->lock);
+    p::g->procs[other.slot].pgid = other.pid;
+  }
+  int status = 123;
+  idroid::test_signal_pending = true;
+  check(wait_guest(0, 0, &status).err == d::EINTR_, "blocking wait interrupted by guest signal");
+  idroid::test_signal_pending = false;
+  byte(held.go, true); close(held.go);
+  byte(other.go, true); close(other.go);
+  host_ended(held);
+  host_ended(other);
+  check(wait_guest(0, WNOHANG, &status).v0 == 0 && status == 123, "wait for own group skips other group");
+  check(wait_guest(-999999, WNOHANG, &status).err == d::ECHILD_, "absent group has no children");
+  idroid::test_autoreap = true;
+  Sys r = wait_guest(-1, WNOHANG, &status);
+  check(!r.err && !r.v0 && status == 123, "autoreap leaves pending child visible");
+  check(ipc::pid_of_task(other.task) == -1, "autoreap retires other task");
+  check(ipc::pid_of_task(held.task) == held.pid, "autoreap preserves spawn ownership");
+  host_ended(held);
+  publish(held);
+  check(wait_guest(-1, WNOHANG, &status).err == d::ECHILD_, "autoreap collects published child");
+  idroid::test_autoreap = false;
+  refs(baseline_refs);
+  puts("ok SIGCHLD autoreap, process groups and pending guest signals");
+}
+
+struct Waiter { int32_t pid; Sys result; int status; std::atomic<bool> entered{false}; };
+void* wait_thread(void* arg) {
+  auto& w = *static_cast<Waiter*>(arg);
+  w.entered.store(true, std::memory_order_release);
+  w.result = wait_guest(w.pid, 0, &w.status);
+  return nullptr;
+}
+void blocking_wait(int32_t selector) {
+  Child c = child(true, false);
+  Waiter w{};
+  w.pid = selector > 0 ? c.pid : -1;
+  pthread_t th;
+  check(pthread_create(&th, nullptr, wait_thread, &w) == 0, "waiting thread");
+  while (!w.entered.load(std::memory_order_acquire)) sched_yield();
+  // The deterministic WNOHANG tests above check the pending boundary; here also
+  // exercise a blocked waiter waking after ownership is committed.
+  usleep(100000);
+  publish(c);
+  byte(c.go, true); close(c.go);
+  check(pthread_join(th, nullptr) == 0, "join waiting thread");
+  check(w.result.err == 0 && w.result.v0 == static_cast<uint64_t>(c.pid) && w.status == (17 << 8),
+        "blocking wait returns the published child");
+  refs(baseline_refs);
+}
+
+void killed_after_exit_report() {
+  Child c = child(false, true);
+  refs(baseline_refs + 2);  // inherited special and registered rights, still owned by the child
+  check(ipc::pid_of_task(c.task) == c.pid, "exit reporter does not destroy its own task");
+  check(p::poll_children(), "exit reporter's host is still running");
+  check(!p::g->procs[c.slot].exited, "NOTE_EXIT waits for actual host death");
+  check(::kill(c.host, SIGKILL) == 0, "kill between exit report and host exit");
+  close(c.go);
+  host_ended(c);
+  p::poll_children();
+  check(p::g->procs[c.slot].task_gone, "observer cleans reported-but-killed child");
+  check(p::g->procs[c.slot].status == SIGKILL, "host signal supersedes pre-exit status");
+  refs(baseline_refs);
+  p::poll_children();
+  ipc::task_destroy(c.task, c.pid);
+  refs(baseline_refs);
+  int status = 0;
+  Sys r = wait_guest(c.pid, 0, &status);
+  check(r.err == 0 && r.v0 == static_cast<uint64_t>(c.pid) && status == SIGKILL, "wait reaps killed reporter");
+  refs(baseline_refs);
+
+  int replacement = ipc::task_create_for_spawn(c.pid + 10000, 0);
+  check(replacement == c.task, "reuse the same IPC slot");
+  ipc::task_destroy(replacement, c.pid);
+  check(ipc::pid_of_task(replacement) == c.pid + 10000, "old PID cannot destroy reused task");
+  refs(baseline_refs + 2);
+  ipc::task_destroy(replacement, c.pid + 10000);
+  refs(baseline_refs);
+  puts("ok exit-report/SIGKILL, observer/reaper cleanup and task-slot reuse");
+}
+
+void background_and_orphan_cleanup() {
+  Child c = child(false, false);
+  p::start_reaper();
+  byte(c.go, true); close(c.go);
+  host_ended(c);
+  for (int i = 0; i < 500 && ipc::pid_of_task(c.task) != -1; ++i) usleep(10000);
+  check(ipc::pid_of_task(c.task) == -1, "task ends without guest wait or kqueue");
+  refs(baseline_refs);
+  int status = 0;
+  check(wait_guest(c.pid, 0, &status).err == 0 && status == (17 << 8), "observer leaves wait status");
+
+  Child parent = reserve_child(false);
+  Child grand = reserve_child(false, parent.slot);
+  int ready[2], go[2];
+  check(pipe(ready) == 0 && pipe(go) == 0, "orphan gates");
+  parent.host = ::fork();
+  check(parent.host >= 0, "orphan parent fork");
+  if (parent.host == 0) {
+    p::g_self = parent.slot; ipc::become_task(parent.task);
+    pid_t host = ::fork();
+    check(host >= 0, "orphan grandchild fork");
+    if (host == 0) {
+      p::g_self = grand.slot; ipc::become_task(grand.task);
+      close(ready[0]); close(go[1]);
+      {
+        shm::Hold h(p::g->lock);
+        p::g->procs[grand.slot].host_pid = getpid();
+      }
+      byte(ready[1], true);
+      byte(go[0], false);
+      p::on_exit(17 << 8); _exit(17);
+    }
+    p::on_exit(17 << 8); _exit(17);
+  }
+  close(ready[1]); close(go[0]);
+  {
+    shm::Hold h(p::g->lock);
+    p::g->procs[parent.slot].host_pid = parent.host;
+  }
+  shm::wake_all(&p::g->events);
+  byte(ready[0], false); close(ready[0]);
+  host_ended(parent);
+  bool adopted = false;
+  for (int i = 0; i < 500; ++i) {
+    {
+      shm::Hold h(p::g->lock);
+      adopted = p::g->procs[grand.slot].ppid == 1;
+    }
+    if (adopted) break;
+    usleep(10000);
+  }
+  check(adopted, "guest orphan adopted by first process");
+  byte(go[1], true); close(go[1]);
+  bool saw_parent = false, saw_grand = false;
+  for (int i = 0; i < 2; ++i) {
+    Sys r = wait_guest(-1, 0, &status);
+    check(r.err == 0 && status == (17 << 8), "adopted host wait status");
+    saw_parent |= r.v0 == static_cast<uint64_t>(parent.pid);
+    saw_grand |= r.v0 == static_cast<uint64_t>(grand.pid);
+  }
+  check(saw_parent && saw_grand, "both orphan family members reaped");
+  refs(baseline_refs);
+  puts("ok asynchronous cleanup without wait/kqueue and orphan adoption");
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  alarm(30);
+  idroid::log_init();
+  shm::init(); p::init_first(1); ipc::init(1);
+  uint32_t name = ipc::port_allocate(1);
+  check(name && ipc::port_insert_right(name, name, 20) == 0, "root send/receive right");
+  check(ipc::special_port_set(0, 4, name) == 0 && ipc::registered_set(0, 0, name) == 0,
+        "root special and registered rights");
+  retained_port = ipc::entry(name)->port;
+  baseline_refs = ipc::g->ports[retained_port].srights;
+  const char* group = argc > 1 ? argv[1] : "all";
+  if (!strcmp(group, "all") || !strcmp(group, "pending")) {
+    pending_waits();
+    pending_autoreap();
+    blocking_wait(-1); blocking_wait(1);
+    puts("ok blocking wildcard and specific waits across publication");
+  }
+  if (!strcmp(group, "all") || !strcmp(group, "exit"))
+    for (int i = 0; i < 8; ++i) killed_after_exit_report();
+  if (!strcmp(group, "all") || !strcmp(group, "reap")) background_and_orphan_cleanup();
+  puts("done");
+}
