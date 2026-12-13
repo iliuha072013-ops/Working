@@ -127,7 +127,7 @@ public final class MainActivity extends Activity {
         else if (Build.VERSION.SDK_INT >= 33) takeBack();
         if (!watch) Installer.recover(this);
         if (savedInstanceState == null) Installer.handle(this, getIntent());  // IPA files (InstallActivity)
-        if (device == Device.PHONE) quickActions = new GuestQuickActions(this);
+        if (device == Device.PHONE) quickActions = new GuestQuickActions(this, panel);
         if (savedInstanceState == null) handleQuickActions(getIntent());
         UpdateCheck.onLaunch(this);  // a newer release on GitHub: offered in a dialog
     }
@@ -142,11 +142,25 @@ public final class MainActivity extends Activity {
 
     private void handleQuickActions(android.content.Intent intent) {
         if (quickActions == null || !GuestQuickActions.ACTION.equals(intent.getAction())) return;
-        if (hasWindowFocus()) quickActions.show();
-        else pendingQuickActions = true;
+        pendingQuickActions = true;
+        showPendingQuickActions();
     }
 
     private boolean pendingQuickActions;
+
+    // 从设置切回时，焦点和 onResume 的先后顺序不固定。只消费一次打开请求。
+    private void showPendingQuickActions() {
+        if (pendingQuickActions && resumed && hasWindowFocus() && !isInPictureInPictureMode()) {
+            pendingQuickActions = false;
+            quickActions.show();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, android.content.Intent data) {
+        super.onActivityResult(request, result, data);
+        InstallActivity.picked(this, request, result, data);
+    }
 
     /** A completed back with no left-edge gesture closes macOS IME, takes iOS Home, or leaves the app. */
     private void backWithoutGesture() {
@@ -397,8 +411,11 @@ public final class MainActivity extends Activity {
         return c.getPackageManager().hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE);
     }
 
+    private boolean openingActivity;
+
     private boolean wantsPip() {
-        return Device.current(this) == Device.PHONE && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PIP, false);
+        return !openingActivity && Device.current(this) == Device.PHONE
+                && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PIP, false);
     }
 
     // Use the displayed panel, excluding any letterboxing. The guest keeps its boot geometry.
@@ -440,6 +457,42 @@ public final class MainActivity extends Activity {
         catch (IllegalStateException | IllegalArgumentException e) { android.util.Log.w("iDroid", "PiP unavailable", e); }
     }
 
+    // 只对这次点击进入小窗，不改变用户回到 Android 桌面时的自动小窗设置。
+    boolean enterSmallWindow() {
+        if (!resumed || panel == null || isFinishing() || isDestroyed() || isInPictureInPictureMode()) return false;
+        try {
+            return hasPip(this) && enterPictureInPictureMode(pipParams());
+        } catch (IllegalStateException | IllegalArgumentException e) {
+            android.util.Log.w("iDroid", "PiP unavailable", e);
+            return false;
+        }
+    }
+
+    @Override
+    public void startActivityForResult(android.content.Intent intent, int request, Bundle options) {
+        // 打开设置或文件选择器不应触发回桌面的自动画中画。
+        openingActivity = true;
+        updatePip();
+        try {
+            super.startActivityForResult(intent, request, options);
+        } catch (RuntimeException e) {
+            openingActivity = false;
+            updatePip();
+            throw e;
+        }
+    }
+
+    @android.annotation.TargetApi(29)
+    @Override
+    public void onTopResumedActivityChanged(boolean topResumed) {
+        super.onTopResumedActivityChanged(topResumed);
+        // 分屏下两个页面可能一直处于 resumed，重新接管输入时也要恢复自动画中画。
+        if (topResumed && openingActivity) {
+            openingActivity = false;
+            updatePip();
+        }
+    }
+
     private void openCameraLink() {
         if (camera != null) return;
         try { camera = new CameraLink(this); }
@@ -460,6 +513,7 @@ public final class MainActivity extends Activity {
             // On while iOS's screen is (PanelView.onPower); off, Android's timeout applies.
             if (panel.isPanelOn()) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             if (resumed) {
+                showPendingQuickActions();
                 openCameraLink();
                 applyImmersiveMode();
                 updatePip();
@@ -471,7 +525,9 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        openingActivity = false;
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
+        showPendingQuickActions();
         if (panel != null && !isInPictureInPictureMode()) openCameraLink();
         updatePip();
         WindowBrightness.apply(this);
@@ -484,7 +540,10 @@ public final class MainActivity extends Activity {
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
         pendingQuickActions = false;
-        if (quickActions != null) quickActions.setActive(false);
+        if (quickActions != null) {
+            quickActions.setActive(false);
+            panel.cancelTouches();
+        }
         super.onPause();
     }
 
@@ -525,10 +584,7 @@ public final class MainActivity extends Activity {
         if (hasFocus) GuestClipboard.onPanelFocus(this);
         if (hasFocus) {
             WindowBrightness.apply(this);
-            if (pendingQuickActions) {
-                pendingQuickActions = false;
-                quickActions.show();
-            }
+            showPendingQuickActions();
             applyImmersiveMode();
         } else {
             View decor = getWindow().peekDecorView();

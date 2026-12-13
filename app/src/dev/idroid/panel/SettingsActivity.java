@@ -27,7 +27,15 @@ import java.io.InputStream;
  * own (AndroidManifest.xml), so that opening it leaves iOS's where it is.
  */
 public final class SettingsActivity extends Activity {
-    private enum Page { MAIN, ABOUT, LICENSES, TEXT }
+    private enum Page { MAIN, DEVICES, NAVIGATION, APPS, DISPLAY, SUPPORT, ABOUT, LICENSES, TEXT }
+    static final String DEVICES = "dev.idroid.panel.DEVICES";
+    static final String NAVIGATION = "dev.idroid.panel.NAVIGATION";
+
+    static void open(Activity activity, String action) {
+        // 已有设置任务可能停在任意页面。让快捷操作明确打开目标分类。
+        activity.startActivity(new android.content.Intent(activity, SettingsActivity.class).setAction(action)
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK | android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP));
+    }
 
     private Ui ui;
     private int WHITE, GREY, GREEN, RED;  // the palette (Ui), under the names the code reads
@@ -108,9 +116,23 @@ public final class SettingsActivity extends Activity {
         if (saved != null) {
             page = Page.valueOf(saved.getString("page", Page.MAIN.name()));
             textAsset = saved.getString("text");
+        } else {
+            page = requestedPage(getIntent());
         }
         if (Build.VERSION.SDK_INT >= 33) takeBack();
         render();
+    }
+
+    private Page requestedPage(android.content.Intent intent) {
+        if (DEVICES.equals(intent.getAction())) return Page.DEVICES;
+        if (NAVIGATION.equals(intent.getAction()) && Device.current(this) == Device.PHONE) return Page.NAVIGATION;
+        return Page.MAIN;
+    }
+
+    @Override
+    protected void onNewIntent(android.content.Intent intent) {
+        super.onNewIntent(intent);
+        go(requestedPage(intent));
     }
 
     @Override
@@ -135,6 +157,7 @@ public final class SettingsActivity extends Activity {
         switch (page) {
             case MAIN: finish(); return;
             case TEXT: go(Page.LICENSES); return;
+            case LICENSES: go(Page.ABOUT); return;
             default: go(Page.MAIN);
         }
     }
@@ -149,8 +172,16 @@ public final class SettingsActivity extends Activity {
     private void render() {
         body.removeAllViews();
         updateDetail = logsDetail = null;
+        Device current = Device.current(this);
+        if ((page == Page.NAVIGATION && current != Device.PHONE) || (page == Page.APPS && !current.ios()))
+            page = Page.MAIN;
         switch (page) {
-            case MAIN: main(); break;
+            case MAIN: main(current); break;
+            case DEVICES: devices(current); break;
+            case NAVIGATION: navigation(current); break;
+            case APPS: apps(current); break;
+            case DISPLAY: display(); break;
+            case SUPPORT: support(current); break;
             case ABOUT: about(); break;
             case LICENSES: licenses(); break;
             case TEXT: text(); break;
@@ -159,45 +190,34 @@ public final class SettingsActivity extends Activity {
 
     // ---- the pages ----
 
-    private void main() {
+    private void main(Device current) {
         title.setText(R.string.settings_title);
         LinearLayout g = group(null);
-        updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
-        if (checking) updateDetail.setText(R.string.update_checking);
-        g = group(getString(R.string.settings_device));
-        Device current = Device.current(this);
+        row(g, getString(R.string.settings_device), current.name + " · " + current.system + " " + current.version,
+                v -> go(Page.DEVICES));
+        if (current == Device.PHONE)
+            row(g, getString(R.string.category_navigation), getString(R.string.category_navigation_detail),
+                    v -> go(Page.NAVIGATION));
+        if (current.ios())
+            row(g, getString(R.string.category_apps),
+                    getString(current == Device.PHONE ? R.string.category_apps_detail : R.string.category_apps_pad),
+                    v -> go(Page.APPS));
+        row(g, getString(R.string.category_display), getString(R.string.category_display_detail),
+                v -> go(Page.DISPLAY));
+        g = group(null);
+        row(g, getString(R.string.category_support),
+                getString(current.ios() ? R.string.category_support_ios : R.string.category_support_detail),
+                v -> go(Page.SUPPORT));
+        row(g, getString(R.string.settings_about), getString(R.string.settings_version, version()), v -> go(Page.ABOUT));
+    }
+
+    private void devices(Device current) {
+        title.setText(R.string.settings_device);
+        LinearLayout g = group(null);
         for (Device d : Device.listed()) {
             boolean now = d == current;
             String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
             row(g, d.name, detail, v -> { if (!now) switchTo(d); });
-        }
-        if (current.ios()) {
-            row(g, getString(R.string.ipa_pick), getString(R.string.ipa_pick_detail, current.system),
-                    v -> InstallActivity.pick(this));
-            row(g, getString(R.string.ipa_history), getString(R.string.ipa_history_detail),
-                    v -> { Installer.recover(this); InstallHistory.show(this); });
-            row(g, getString(R.string.net_check), getString(R.string.net_check_detail),
-                    v -> NetworkCheck.show(this, current));
-        }
-        if (current == Device.PHONE && MainActivity.hasPip(this)) {
-            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
-            boolean on = prefs.getBoolean(MainActivity.PIP, false);
-            ui.switchRow(g, getString(R.string.settings_pip),
-                    getString(on ? R.string.settings_pip_on : R.string.settings_pip_off, current.words(current.kind)), on,
-                    (button, checked) -> {
-                        prefs.edit().putBoolean(MainActivity.PIP, checked).apply();
-                        button.post(this::render);  // (not inside the switch's own callback)
-                    });
-        }
-        if (current == Device.PHONE && android.os.Build.VERSION.SDK_INT >= 30) {
-            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
-            boolean on = prefs.getBoolean(MainActivity.NAV_BAR, false);
-            ui.switchRow(g, getString(R.string.settings_nav_bar),
-                    getString(on ? R.string.settings_nav_bar_on : R.string.settings_nav_bar_off), on,
-                    (button, checked) -> {
-                        prefs.edit().putBoolean(MainActivity.NAV_BAR, checked).apply();
-                        button.post(this::render);
-                    });
         }
         if (current == Device.WATCH) {
             // On a wrist by default: a watch on its charger shows Nightstand mode when left alone.
@@ -209,6 +229,59 @@ public final class SettingsActivity extends Activity {
                         button.post(this::render);
                     });
         }
+    }
+
+    private void apps(Device current) {
+        title.setText(R.string.category_apps);
+        LinearLayout g = group(null);
+        row(g, getString(R.string.ipa_pick), getString(R.string.ipa_pick_detail, current.system),
+                v -> InstallActivity.pick(this));
+        row(g, getString(R.string.ipa_history), getString(R.string.ipa_history_detail),
+                v -> { Installer.recover(this); InstallHistory.show(this); });
+        if (current == Device.PHONE)
+            row(g, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
+    }
+
+    private void navigation(Device current) {
+        title.setText(R.string.category_navigation);
+        LinearLayout guest = group(null);
+        android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+        ui.switchRow(guest, getString(R.string.nav_button), getString(R.string.nav_button_detail),
+                QuickButton.enabled(prefs),
+                (button, checked) -> prefs.edit().putBoolean(QuickButton.ENABLED, checked).apply());
+        row(guest, getString(R.string.nav_title), getString(R.string.nav_detail), v -> {
+            startActivity(new android.content.Intent(this, MainActivity.class)
+                    .setAction(GuestQuickActions.ACTION)
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                            | android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP
+                            | android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP));
+        });
+        row(guest, getString(R.string.nav_customize), getString(R.string.nav_customize_detail),
+                v -> QuickEditor.show(this));
+        if (!MainActivity.hasPip(this) && Build.VERSION.SDK_INT < 30) return;
+        LinearLayout g = group(null);
+        if (MainActivity.hasPip(this)) {
+            boolean on = prefs.getBoolean(MainActivity.PIP, false);
+            ui.switchRow(g, getString(R.string.settings_pip),
+                    getString(on ? R.string.settings_pip_on : R.string.settings_pip_off, current.words(current.kind)), on,
+                    (button, checked) -> {
+                        prefs.edit().putBoolean(MainActivity.PIP, checked).apply();
+                        button.post(this::render);  // (not inside the switch's own callback)
+                    });
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            boolean on = prefs.getBoolean(MainActivity.NAV_BAR, false);
+            ui.switchRow(g, getString(R.string.settings_nav_bar),
+                    getString(on ? R.string.settings_nav_bar_on : R.string.settings_nav_bar_off), on,
+                    (button, checked) -> {
+                        prefs.edit().putBoolean(MainActivity.NAV_BAR, checked).apply();
+                        button.post(this::render);
+                    });
+        }
+    }
+
+    private void display() {
+        title.setText(R.string.category_display);
         if (Device.current(this) == Device.PHONE) {
             android.content.SharedPreferences prefs = getSharedPreferences(PhoneDisplay.PREFS, MODE_PRIVATE);
             PhoneDisplay display = new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390),
@@ -221,7 +294,7 @@ public final class SettingsActivity extends Activity {
             // The default is worth knowing only while these still are; a choice just made says what it takes.
             ui.footer(screen, hint != null ? hint : getString(R.string.display_next_boot));
         }
-        g = group(getString(R.string.panel_brightness));
+        LinearLayout g = group(getString(R.string.panel_brightness));
         android.widget.SeekBar brightness = new android.widget.SeekBar(this);
         android.widget.Switch follow = WindowBrightness.controls(this, null, brightness);
         follow.setText(null);
@@ -242,33 +315,21 @@ public final class SettingsActivity extends Activity {
                     getString(R.string.settings_turnip_detail, getString(mode.label)), v -> chooseTurnipMode(mode));
             ui.footer(gpu, Device.current(this).words(getString(R.string.display_next_boot)));
         }
-        if (Device.current(this) == Device.PHONE) {
-            // The features of the running iOS, apart from how it is shown.
-            LinearLayout guest = group(null);
-            row(guest, getString(R.string.nav_title), getString(R.string.nav_detail), v -> {
-                startActivity(new android.content.Intent(this, MainActivity.class)
-                        .setAction(GuestQuickActions.ACTION)
-                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
-                                | android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP
-                                | android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP));
-            });
-            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
-            ui.switchRow(guest, getString(R.string.nav_button), getString(R.string.nav_button_detail),
-                    prefs.getBoolean(QuickButton.ENABLED, false),
-                    (button, checked) -> prefs.edit().putBoolean(QuickButton.ENABLED, checked).apply());
-            row(guest, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
-        }
-        g = group(null);
+    }
+
+    private void support(Device current) {
+        title.setText(R.string.category_support);
+        LinearLayout g = group(null);
+        if (current.ios())
+            row(g, getString(R.string.net_check), getString(R.string.net_check_detail),
+                    v -> NetworkCheck.show(this, current));
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail), v -> shareLogs());
         if (collecting) logsDetail.setText(R.string.logs_collecting);
         row(g, getString(R.string.diag_title), null, v -> diagnostics.show(this));
         row(g, getString(R.string.exit_title), getString(R.string.exit_detail), v -> ExitReport.preview(this));
-        if (Device.current(this).ios())
+        if (current.ios())
             row(g, getString(R.string.crashes_title), getString(R.string.crashes_detail), v -> showCrashes());
-        g = group(null);
-        row(g, getString(R.string.settings_about), null, v -> go(Page.ABOUT));
-        row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
     }
 
     private void chooseRefreshMode(Gpu.RefreshMode current) {
@@ -358,6 +419,11 @@ public final class SettingsActivity extends Activity {
         label(head, getString(R.string.settings_version, version()), 14, GREY).setGravity(Gravity.CENTER_HORIZONTAL);
         body.addView(head);
 
+        LinearLayout app = group(null);
+        updateDetail = row(app, getString(R.string.settings_update), getString(R.string.settings_version, version()),
+                v -> checkUpdate());
+        if (checking) updateDetail.setText(R.string.update_checking);
+        row(app, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
         paragraph(getString(R.string.about_body));
         LinearLayout g = group(null);
         row(g, getString(R.string.about_site), "idroid.run", v -> UpdateCheck.open(this, SITE));
