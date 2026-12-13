@@ -23,7 +23,7 @@ if [ -x "$CXX" ]; then
     tests/host/locktest.cpp kernel/shm.cpp kernel/bsd_lock.cpp kernel/proc.cpp kernel/darwin.cpp \
     -o build/host/locktest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
-    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--wrap=kill -Wl,--wrap=waitid \
     tests/host/proclifecycle.cpp kernel/shm.cpp kernel/log.cpp kernel/darwin.cpp -o build/host/proclifecycle
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/waittest.cpp kernel/shm.cpp -o build/host/waittest

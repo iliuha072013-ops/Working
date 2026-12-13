@@ -20,6 +20,7 @@ std::atomic<int> thread_attempts{0};
 bool test_signal_pending;
 bool guest_sigchld_autoreap() { return test_autoreap; }
 bool guest_signal_has_pending(ThreadHost*) { return test_signal_pending; }
+bool guest_signal_is_caught(int) { return false; }
 namespace torch {
 void on_process_exit() {}
 void release_process(int32_t) {}
@@ -30,6 +31,28 @@ int create_host_thread(pthread_t* th, const pthread_attr_t* attr, void* (*fn)(vo
   if (int err = thread_error.exchange(0)) return err;
   return pthread_create(th, attr, fn, arg);
 }
+}
+
+
+// Host kill() is wrapped (-Wl,--wrap=kill): record any attempt to signal a pid <= 0.
+std::atomic<int> g_kill_nonpositive{0};
+extern "C" int __real_kill(pid_t, int);
+extern "C" int __wrap_kill(pid_t pid, int sig) {
+  if (pid <= 0) { g_kill_nonpositive++; return 0; }
+  return __real_kill(pid, sig);
+}
+// Host waitid() is wrapped (-Wl,--wrap=waitid): fail the next collecting waitid (P_PID,
+// WNOHANG, no WNOWAIT: the stray path) with a chosen errno.
+std::atomic<int> g_waitid_fail_left{0};
+int g_waitid_fail_errno = 0;
+extern "C" int __real_waitid(idtype_t, id_t, siginfo_t*, int);
+extern "C" int __wrap_waitid(idtype_t type, id_t id, siginfo_t* si, int options) {
+  if (type == P_PID && (options & WNOHANG) && !(options & WNOWAIT) && g_waitid_fail_left > 0) {
+    g_waitid_fail_left--;
+    errno = g_waitid_fail_errno;
+    return -1;
+  }
+  return __real_waitid(type, id, si, options);
 }
 
 // These resource kinds are not used here. Fail if a teardown unexpectedly reaches one.
@@ -444,6 +467,267 @@ void dyld_record() {
         "exec reopens dyld registration once");
   puts("ok dyld reply capacity, legacy/full ABI, update finalization and exec replacement");
 }
+
+Sys guest_kill(int32_t pid, int darwin_sig) {
+  idroid::trap::Ctx ctx{};
+  uint64_t a[3] = {static_cast<uint64_t>(pid), static_cast<uint64_t>(darwin_sig), 1};
+  return p::kill(ctx, a);
+}
+bool slot_retired(const Child& c) {
+  shm::Hold h(p::g->lock);
+  auto& e = p::g->procs[c.slot];
+  return !(e.used && e.pid == c.pid);
+}
+bool strays_empty() {
+  shm::Hold h(p::g->lock);
+  for (int32_t s : p::g->strays) if (s) return false;
+  return true;
+}
+bool host_reaped(pid_t host) {  // not even a zombie of ours any more
+  siginfo_t si{};
+  return waitid(P_PID, host, &si, WEXITED | WNOHANG | WNOWAIT) < 0 && errno == ECHILD;
+}
+
+// Scenario A: the parent reserved a slot and IPC task, then died before fork_guest().
+void q1_no_fork() {
+  Child parent = reserve_child(false);
+  int info[2];
+  check(pipe(info) == 0, "A pipe");
+  parent.host = ::fork();
+  check(parent.host >= 0, "A parent fork");
+  if (parent.host == 0) {
+    close(info[0]);
+    p::g_self = parent.slot; ipc::become_task(parent.task);
+    { shm::Hold h(p::g->lock); p::g->procs[parent.slot].host_pid = getpid(); }
+    Child ghost = reserve_child(true, parent.slot);
+    check(::write(info[1], &ghost, sizeof ghost) == sizeof ghost, "A send");
+    raise(SIGKILL);
+  }
+  close(info[1]);
+  { shm::Hold h(p::g->lock); p::g->procs[parent.slot].host_pid = parent.host; }
+  shm::wake_all(&p::self().child_events);  // as posix_spawn/fork do after publishing
+  Child ghost{};
+  check(::read(info[0], &ghost, sizeof ghost) == sizeof ghost, "A recv");
+  close(info[0]);
+  host_ended(parent);
+  for (int i = 0; i < 8 && !slot_retired(ghost); ++i) p::poll_children();
+  check(slot_retired(ghost), "A: host-less reservation retired by pid 1");
+  check(ipc::pid_of_task(ghost.task) == -1, "A: its IPC task destroyed");
+  check(guest_kill(ghost.pid, 0).err == d::ESRCH_, "A: retired pid no longer exists");
+  int status = 0;
+  check(wait_guest(parent.pid, 0, &status).err == 0, "A: collect killed parent");
+  check(wait_guest(-1, WNOHANG, &status).err == d::ECHILD_, "A: pid 1 wait4(-1) reaches ECHILD");
+  check(!p::poll_children(), "A: observer has nothing left to poll");
+  refs(baseline_refs);
+  puts("ok A: reservation without a host child is retired; no slot, task or phantom child left");
+}
+
+// kill() on a live reservation that has no host process yet.
+void q1_kill_guard() {
+  Child c = reserve_child(true);
+  { shm::Hold h(p::g->lock); p::g->procs[c.slot].suspend_count = 1; }
+  g_kill_nonpositive = 0;
+  check(guest_kill(c.pid, 0).err == 0, "kill(pid, 0) still reports the reserved process");
+  check(guest_kill(c.pid, 19 /* Darwin SIGCONT */).err == d::ESRCH_, "SIGCONT without host is ESRCH");
+  int32_t sc;
+  { shm::Hold h(p::g->lock); sc = p::g->procs[c.slot].suspend_count; }
+  check(sc == 1, "SIGCONT without host leaves the START_SUSPENDED hold");
+  check(guest_kill(c.pid, 9 /* SIGKILL */).err == d::ESRCH_, "SIGKILL without host is ESRCH");
+  check(g_kill_nonpositive == 0, "host kill() never called with pid <= 0");
+  p::discard_child(c.slot, c.task, c.pid, 0);
+  refs(baseline_refs);
+  puts("ok kill guard: existence kept, no kill(0), suspend state untouched");
+}
+
+// Scenario B: a real child exists but publishes only after pid 1 retired its slot.
+void q1_late_child(bool with_reaper) {
+  if (with_reaper) {
+    check(!p::start_reaper(), "observer thread");
+    usleep(50000);  // let it reach its idle wait: only the publication wake may start it
+  }
+  Child parent = reserve_child(false);
+  struct Info { Child kid; pid_t host; } in{};
+  int info[2], gate[2], res[2];
+  check(pipe(info) == 0 && pipe(gate) == 0 && pipe(res) == 0, "B pipes");
+  parent.host = ::fork();
+  check(parent.host >= 0, "B parent fork");
+  if (parent.host == 0) {
+    close(info[0]); close(gate[1]); close(res[0]);
+    p::g_self = parent.slot; ipc::become_task(parent.task);
+    { shm::Hold h(p::g->lock); p::g->procs[parent.slot].host_pid = getpid(); }
+    Child kid = reserve_child(false, parent.slot);
+    pid_t host = ::fork();  // fork_guest() returned in both; neither has published host_pid
+    if (host == 0) {
+      close(info[1]);
+      byte(gate[0], false);  // held until pid 1 has retired the slot
+      p::g_self = kid.slot;
+      p::claim_reservation_or_exit(kid.slot, kid.pid);
+      char c = 'C';           // only reached if the claim unexpectedly succeeds
+      ::write(res[1], &c, 1);
+      _exit(0);
+    }
+    Info out{kid, host};
+    check(::write(info[1], &out, sizeof out) == sizeof out, "B send");
+    raise(SIGKILL);           // the parent dies before publishing
+  }
+  close(info[1]); close(gate[0]); close(res[1]);
+  { shm::Hold h(p::g->lock); p::g->procs[parent.slot].host_pid = parent.host; }
+  shm::wake_all(&p::self().child_events);  // as posix_spawn/fork do after publishing
+  check(::read(info[0], &in, sizeof in) == sizeof in, "B recv");
+  close(info[0]);
+  host_ended(parent);
+  // The observer drops the process lock before it destroys the IPC task.
+  for (int i = 0; i < 500; ++i) {
+    if (slot_retired(in.kid) && ipc::pid_of_task(in.kid.task) == -1) break;
+    if (!with_reaper) p::poll_children(); else usleep(10000);
+  }
+  check(slot_retired(in.kid), "B: unpublished reservation retired after parent death");
+  check(ipc::pid_of_task(in.kid.task) == -1, "B: retired IPC task destroyed before the child resumes");
+  int status = 0;
+  check(wait_guest(parent.pid, 0, &status).err == 0, "B: collect killed parent");
+  refs(baseline_refs);
+  // Reuse exactly that slot for an unrelated reservation before the late child resumes.
+  Child reuse[16]; int nreuse = 0;
+  do { reuse[nreuse] = reserve_child(false); } while (reuse[nreuse++].slot != in.kid.slot && nreuse < 16);
+  const Child& other = reuse[nreuse - 1];
+  check(other.slot == in.kid.slot, "B: slot reused");
+  {
+    siginfo_t si{};  // alive and now ours: the subreaper inherited it from the dead parent
+    int r = waitid(P_PID, in.host, &si, WEXITED | WNOHANG | WNOWAIT);
+    check(r == 0 && si.si_pid == 0, "B: late child is now a host child of pid 1 (subreaper)");
+  }
+  byte(gate[1], true); close(gate[1]);
+  char c;
+  check(::read(res[0], &c, 1) == 0, "B: late child's claim rejected (it exited without publishing)");
+  close(res[0]);
+  bool reaped = false;
+  // waitid consumes the status before the observer clears the shared record.
+  for (int i = 0; i < 500; ++i) {
+    reaped = host_reaped(in.host);
+    if (reaped && strays_empty()) break;
+    if (!with_reaper && !reaped) {
+      siginfo_t si{};
+      waitid(P_PID, in.host, &si, WEXITED | WNOWAIT);  // until it is a zombie of ours
+      p::poll_children();
+    } else {
+      usleep(10000);
+    }
+  }
+  check(reaped, "B: rejected real host child collected by pid 1 (no zombie left)");
+  check(strays_empty(), "B: stray record consumed");
+  {
+    shm::Hold h(p::g->lock);
+    auto& e = p::g->procs[other.slot];
+    check(e.used && e.pid == other.pid && e.host_pid == 0 && e.task == other.task,
+          "B: reused slot untouched by the late child");
+  }
+  check(ipc::pid_of_task(other.task) == other.pid, "B: reused slot's IPC task intact");
+  for (int i = 0; i < nreuse; ++i) p::discard_child(reuse[i].slot, reuse[i].task, reuse[i].pid, 0);
+  check(wait_guest(-1, WNOHANG, &status).err == d::ECHILD_, "B: no phantom child left");
+  refs(baseline_refs);
+  printf("ok B%s: late real child rejected, slot reuse safe, task released, host child reaped\n",
+         with_reaper ? " (observer thread)" : " (manual polls)");
+}
+
+// Rejected children of pid 1 for one retired reservation: claim_reservation_or_exit()
+// fails in each, so each records itself (or waits for a free record) and exits.
+struct Rejected { Child r; pid_t host[24]; int n; int res; };
+Rejected rejected_children(int n) {
+  Rejected out{};
+  out.r = reserve_child(false);
+  p::discard_child(out.r.slot, out.r.task, out.r.pid, 0);  // retired before any child claims
+  int res[2];
+  check(pipe(res) == 0, "rejected pipe");
+  for (int i = 0; i < n; ++i) {
+    pid_t h = ::fork();
+    check(h >= 0, "rejected fork");
+    if (h == 0) {
+      close(res[0]);
+      p::claim_reservation_or_exit(out.r.slot, out.r.pid);
+      char c = 'C';  // only reached if the claim unexpectedly succeeds
+      ::write(res[1], &c, 1);
+      _exit(0);
+    }
+    out.host[out.n++] = h;
+  }
+  close(res[1]);
+  out.res = res[0];
+  return out;
+}
+int strays_used() {
+  shm::Hold h(p::g->lock);
+  int k = 0;
+  for (int32_t s : p::g->strays) k += s != 0;
+  return k;
+}
+bool stray_recorded(pid_t host) {
+  shm::Hold h(p::g->lock);
+  for (int32_t s : p::g->strays) if (s == host) return true;
+  return false;
+}
+bool host_alive(pid_t host) {  // ours and not exited
+  siginfo_t si{};
+  return waitid(P_PID, host, &si, WEXITED | WNOHANG | WNOWAIT) == 0 && si.si_pid == 0;
+}
+void finish_rejected(Rejected& x, const char* what) {
+  bool all = false;
+  for (int k = 0; k < 3000 && !all; ++k) {
+    p::poll_children();
+    all = true;
+    for (int i = 0; i < x.n; ++i) all = all && host_reaped(x.host[i]);
+    if (!all) usleep(1000);
+  }
+  check(all, what);
+  check(strays_empty(), "every stray record freed");
+  char c;
+  check(::read(x.res, &c, 1) == 0, "no rejected child claimed the retired slot");
+  close(x.res);
+  refs(baseline_refs);
+}
+
+// More rejected children than records, all before pid 1 polls: none may exit unrecorded.
+void q1_stray_overflow() {
+  constexpr int kN = 20;
+  Rejected x = rejected_children(kN);
+  for (int k = 0; k < 2000 && strays_used() < p::kStrays; ++k) usleep(1000);
+  check(strays_used() == p::kStrays, "records fill up");
+  usleep(50000);
+  int waiting = 0;
+  for (int i = 0; i < kN; ++i) {
+    if (stray_recorded(x.host[i])) continue;
+    check(host_alive(x.host[i]), "an unrecorded rejected child waits for a record instead of exiting");
+    ++waiting;
+  }
+  check(waiting == kN - p::kStrays, "the rest are waiting");
+  finish_rejected(x, "all rejected children collected by pid 1 by exact pid");
+  printf("ok stray records: %d rejected children with %d records, none left unreaped\n", kN, p::kStrays);
+}
+
+// A failing collect (EINTR, then another error) must not drop the record.
+void q1_stray_waitid_errors() {
+  Rejected x = rejected_children(1);
+  for (int k = 0; k < 2000 && !stray_recorded(x.host[0]); ++k) usleep(1000);
+  check(stray_recorded(x.host[0]), "rejected child recorded");
+  siginfo_t si{};
+  check(waitid(P_PID, x.host[0], &si, WEXITED | WNOWAIT) == 0, "rejected child exited");
+  g_waitid_fail_errno = EINTR; g_waitid_fail_left = 1;
+  p::poll_children();
+  check(g_waitid_fail_left == 0, "EINTR injected");
+  check(host_reaped(x.host[0]) && strays_empty(), "EINTR retried: collected in the same pass");
+  close(x.res);
+  refs(baseline_refs);
+
+  Rejected y = rejected_children(1);
+  for (int k = 0; k < 2000 && !stray_recorded(y.host[0]); ++k) usleep(1000);
+  check(stray_recorded(y.host[0]), "second rejected child recorded");
+  check(waitid(P_PID, y.host[0], &si, WEXITED | WNOWAIT) == 0, "second rejected child exited");
+  g_waitid_fail_errno = EINVAL; g_waitid_fail_left = 1;
+  check(p::poll_children(), "a kept record keeps the observer polling");
+  check(g_waitid_fail_left == 0, "EINVAL injected");
+  check(stray_recorded(y.host[0]) && !host_reaped(y.host[0]), "record kept after a failed collect");
+  finish_rejected(y, "collected on a later pass");
+  puts("ok stray collect errors: EINTR retried, other errors keep the record");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -470,6 +754,13 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 8; ++i) killed_after_exit_report();
   }
   if (!strcmp(group, "all") || !strcmp(group, "dyld")) dyld_record();
+  // Manual polls must not race an observer thread: run them before any test starts one
+  // (the observer, once started, runs for the rest of the process).
+  if (!strcmp(group, "all") || !strcmp(group, "q1")) {
+    q1_no_fork(); q1_kill_guard(); q1_late_child(false);
+    q1_stray_overflow(); q1_stray_waitid_errors();
+  }
   if (!strcmp(group, "all") || !strcmp(group, "reap")) background_and_orphan_cleanup();
+  if (!strcmp(group, "all") || !strcmp(group, "q1")) q1_late_child(true);
   puts("done");
 }

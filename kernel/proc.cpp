@@ -111,6 +111,8 @@ struct Proc {
   char pending_container[512];    // issued to this pid, not inherited on fork or spawn
 };
 
+constexpr int kStrays = 16;
+
 struct Table {
   shm::Lock lock;
   std::atomic<uint32_t> events;  // bumped on every exec, fork and exit (EVFILT_PROC)
@@ -119,6 +121,10 @@ struct Table {
   std::atomic<int32_t> mem_level;  // host memory pressure for every guest process (in the arena,
                                    // so forks and other processes read pid 1's live value)
   Proc procs[kMaxProcs];  // a slot stays taken until the process is reaped
+  // Host children of pid 1 with no slot: real children whose reservation pid 1 retired
+  // after their parent died before publishing them. pid 1 collects each by exact pid and
+  // frees the record only once collected.
+  int32_t strays[kStrays];
 };
 
 Table* g;
@@ -157,6 +163,38 @@ void discard_child(int pslot, int slot, int32_t pid, pid_t host) {
   if (task >= 0) ipc::task_destroy(task, pid);
   shm::wake_all(&self().child_events);
   shm::wake_all(&g->events);
+}
+
+// A new host child publishes itself in its reserved slot. pid 1 retires a reservation
+// whose parent died before publishing a host child; a real child that arrives after that
+// must not touch the retired (maybe reused) slot or its destroyed IPC task. Its parent
+// died, so the subreaper (pid 1's host process) is now its parent: record the host pid
+// for pid 1 to collect by exact pid, then exit.
+void claim_reservation_or_exit(int pslot, int32_t pid) {
+  const pid_t me = getpid();
+  for (;;) {
+    const uint32_t seq = g->events.load(std::memory_order_acquire);
+    int done = 0;  // 1: recorded; 2: not pid 1's child, nothing here can collect it
+    {
+      shm::Hold h(g->lock);
+      Proc& p = g->procs[pslot];
+      if (p.used && p.pid == pid && !p.exited) {
+        p.host_pid = me;
+        return;
+      }
+      if (::getppid() != g->procs[0].host_pid) {
+        done = 2;
+      } else {
+        for (int32_t& s : g->strays)
+          if (!s) { s = me; done = 1; break; }
+      }
+    }
+    if (done == 1) shm::wake_all(&g->procs[0].child_events);
+    if (done) _exit(127);
+    // Every record is in use. pid 1 frees one only after collecting that child, then bumps
+    // events: wait for it rather than exit unrecorded.
+    shm::wait(&g->events, seq, 50LL * 1000 * 1000);
+  }
 }
 
 // p_comm as XNU sets it at exec: the last component of the full path, before `path` may
@@ -623,10 +661,24 @@ void shed_under_pressure() {
 static bool poll_children(bool* exiting = nullptr) {
   struct Child { int slot; pid_t host; int32_t pid; };
   static thread_local Child kids[kMaxProcs];
-  int n = 0;
+  struct Retired { int task; int32_t pid; };
+  static thread_local Retired retired[kMaxProcs];
+  struct Stray { int idx; int32_t host; };
+  Stray strays[kStrays];
+  int n = 0, nretired = 0, nstrays = 0;
   bool running = false;
+  // One thread of pid 1 at a time collects strays, so a record is freed only by the thread
+  // that collected its child.
+  static std::atomic<bool> collecting{false};
+  const bool collect = g_self == 0 && !collecting.exchange(true, std::memory_order_acquire);
   {
     shm::Hold h(g->lock);
+    if (g_self == 0)
+      for (int i = 0; i < kStrays; ++i) {
+        if (!g->strays[i]) continue;
+        if (collect) strays[nstrays++] = {i, g->strays[i]};
+        else running = true;  // another thread is collecting: look again
+      }
     for (int k = 1; k < kMaxProcs; ++k) {
       Proc& p = g->procs[k];
       if (!p.used) continue;
@@ -634,6 +686,15 @@ static bool poll_children(bool* exiting = nullptr) {
       if (g_self == 0 && p.parent_slot != 0) {
         const Proc& parent = g->procs[p.parent_slot];
         if (!parent.used || parent.pid != p.ppid || parent.exited) {
+          if (p.host_pid <= 0) {
+            // The parent died between reserving this slot and publishing a host child.
+            // Retire it; a real child that arrives later fails its claim (see above).
+            p.exited = true;
+            p.used = false;
+            int t = take_task(p);
+            if (t >= 0) retired[nretired++] = {t, p.pid};
+            continue;
+          }
           p.ppid = self().pid;
           p.parent_slot = 0;
           p.spawn_pending = false;
@@ -648,6 +709,32 @@ static bool poll_children(bool* exiting = nullptr) {
       kids[n++] = {k, p.host_pid, p.pid};
     }
   }
+  for (int i = 0; i < nretired; ++i) ipc::task_destroy(retired[i].task, retired[i].pid);
+  if (nretired) shm::wake_all(&g->events);
+  bool freed = false;
+  for (int i = 0; i < nstrays; ++i) {
+    // Only this exact pid, never a wildcard: unpublished guest children keep their status.
+    siginfo_t si{};
+    int r;
+    do r = waitid(P_PID, static_cast<id_t>(strays[i].host), &si, WEXITED | WNOHANG);
+    while (r != 0 && errno == EINTR);
+    if (r == 0 && si.si_pid == 0) {  // recorded, not yet exited: look again soon
+      running = true;
+      if (exiting) *exiting = true;
+      continue;
+    }
+    if (r != 0 && errno != ECHILD) {  // keep the record and try again on the next pass
+      logf("ikernel: stray host child %d: waitid errno %d", strays[i].host, errno);
+      running = true;
+      continue;
+    }
+    // Collected now, or (ECHILD) nothing is left to collect: only then free the record.
+    shm::Hold h(g->lock);
+    if (g->strays[strays[i].idx] == strays[i].host) g->strays[strays[i].idx] = 0;
+    freed = true;
+  }
+  if (collect) collecting.store(false, std::memory_order_release);
+  if (freed) shm::wake_all(&g->events);  // a rejected child may be waiting for a free record
   for (int i = 0; i < n; ++i) {
     siginfo_t si{};
     // WNOWAIT: the guest's wait4 collects it.
@@ -1014,10 +1101,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   // Child (or exec in place).
   if (!setexec) {
     g_self = pslot;
-    {
-      shm::Hold h(g->lock);
-      g->procs[pslot].host_pid = getpid();
-    }
+    claim_reservation_or_exit(pslot, pid);
     ipc::become_task(slot);
     threads::reset_after_fork();
     kevent::reset_after_fork();
@@ -1163,10 +1247,7 @@ trap::Sys fork() {
     return trap::Sys::ok(static_cast<uint64_t>(pid), 0);
   }
   g_self = pslot;
-  {
-    shm::Hold h(g->lock);
-    g->procs[pslot].host_pid = getpid();
-  }
+  claim_reservation_or_exit(pslot, pid);
   ipc::become_task(slot);
   threads::reset_after_fork();
   kevent::reset_after_fork();
@@ -1611,20 +1692,16 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     Proc* p = by_pid(gpid);
     if (!p) return trap::Sys::fail(d::ESRCH_);
     hpid = p->host_pid;
-  }
-  if (sig == 0) return trap::Sys::ok();
-  if (sig == SIGCONT) {
-    // Also releases a child held by POSIX_SPAWN_START_SUSPENDED.
-    Proc* p;
-    {
-      shm::Hold h(g->lock);
-      p = by_pid(gpid);
-    }
-    if (p && p->suspend_count > 0) {
+    // SIGCONT also releases a child held by POSIX_SPAWN_START_SUSPENDED: in this same hold,
+    // so a reused slot is never touched, and only once it has a host process.
+    if (sig == SIGCONT && hpid > 0 && p->suspend_count > 0) {
       __atomic_store_n(&p->suspend_count, 0, __ATOMIC_RELEASE);
       shm::wake_all(&p->suspend_seq);
     }
   }
+  if (sig == 0) return trap::Sys::ok();
+  // No host process yet (or ever): ::kill(0) would hit the caller's own process group.
+  if (hpid <= 0) return trap::Sys::fail(d::ESRCH_);
   if (gpid == self().pid && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT &&
       !guest_signal_is_caught(static_cast<int>(a[1]))) {
     ILOG(kMissing, "kill(self, %d): guest signal has no handler", static_cast<int>(a[1]));
