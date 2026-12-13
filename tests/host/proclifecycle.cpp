@@ -259,9 +259,22 @@ void guest_abort() {
   int status;
   check(p::event_state(c.pid, &execs, &forks, &exited, &status) && exited && status == 6,
         "NOTE_EXITSTATUS preserves reported SIGABRT across host _exit(134)");
-  check(wait_guest(c.pid, 0, &status).err == 0, "reap aborted guest");
+  int event_status = status;
+  status = 0;
+  check(wait_guest(c.pid, 0, &status).err == 0 && status == event_status,
+        "wait4 and NOTE_EXITSTATUS agree on reported SIGABRT");
+  // A waiter may win before the observer. Darwin SIGBUS (10) must not be
+  // translated a second time as Linux SIGUSR1.
+  Child bus = child(false, false, 10, 128 + SIGBUS);
+  byte(bus.go, true); close(bus.go);
+  check(wait_guest(-1, 0, &status).v0 == static_cast<uint64_t>(bus.pid) && status == 10,
+        "wildcard wait preserves reported Darwin SIGBUS before observation");
+  Child normal = child(false, false, 134 << 8, 134);
+  byte(normal.go, true); close(normal.go);
+  check(wait_guest(normal.pid, 0, &status).err == 0 && status == (134 << 8),
+        "a real exit code of 134 stays a normal exit");
   refs(baseline_refs);
-  puts("ok guest SIGABRT preserved across normal host exit");
+  puts("ok wait4 and NOTE_EXITSTATUS preserve guest signals across normal host exit");
 }
 
 // Run in a separate arena so the initial process really can exit first.

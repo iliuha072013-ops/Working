@@ -1441,7 +1441,8 @@ namespace {
 // wait could consume a failed spawn's status before its caller sees the error.
 // Keep the lock across each nonblocking wait so a recycled PID cannot match.
 trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread) {
-  constexpr int64_t kPollNs = 50000000;
+  // The observer wakes us for exits, but it does not watch for stops.
+  const int64_t poll_ns = (options & WUNTRACED) ? 50000000LL : 1000000000LL;
   constexpr int64_t kExitRetryNs = 50000;
   int64_t exit_retry_ns = kExitRetryNs;
   for (;;) {
@@ -1478,6 +1479,13 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread)
           continue;
         }
         pid = p.pid;
+        // Return a Darwin status. A guest abort can end in a normal host
+        // _exit(134). The reported signal is already in Darwin numbering,
+        // even when wait4 wins the race with the observer.
+        if (WIFEXITED(st) && p.exit_reported && WIFSIGNALED(p.status))
+          st = p.status;
+        else
+          st = wait_status_to_darwin(st);
         if (WIFEXITED(st) || WIFSIGNALED(st)) {
           p.exited = true;
           p.used = false;
@@ -1514,9 +1522,9 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread)
     // on_exit wakes us just before the host makes the status waitable. There
     // may be no further wake until the observer polls. Retry promptly during
     // that gap, backing off if the child stalls while exiting.
-    shm::wait(&self().child_events, ev, exiting ? exit_retry_ns : kPollNs);
+    shm::wait(&self().child_events, ev, exiting ? exit_retry_ns : poll_ns);
     if (!exiting) exit_retry_ns = kExitRetryNs;
-    else if (exit_retry_ns < kPollNs) exit_retry_ns = std::min(exit_retry_ns * 2, kPollNs);
+    else if (exit_retry_ns < poll_ns) exit_retry_ns = std::min(exit_retry_ns * 2, poll_ns);
   }
 }
 }  // namespace
@@ -1540,8 +1548,7 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
     auto result = wait_child(gpid, options, st, c.th);
     if (result.err || !result.v0) return result;
     if (autoreap && (WIFEXITED(st) || WIFSIGNALED(st))) continue;
-    int dst = wait_status_to_darwin(st);
-    if (a[1]) memcpy(reinterpret_cast<void*>(a[1]), &dst, 4);
+    if (a[1]) memcpy(reinterpret_cast<void*>(a[1]), &st, 4);
     if (a[3]) memset(reinterpret_cast<void*>(a[3]), 0, 144);
     return result;
   }
