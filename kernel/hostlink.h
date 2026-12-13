@@ -50,8 +50,10 @@
 //     (bit 2), f32 first x, y, second x, y (-1..1, y positive up);
 //   a mouse report, 32 bytes: u32 'IDMR', u32 slot, u32 buttons (left, right, middle, back,
 //     forward, 6..8), f32 relative x, y (right/down), horizontal and vertical wheel (right/up), u32 reserved;
-//   a wheel's turn: u32 'IDCR', f32 how far (a watch's Digital Crown: positive scrolls
-//     down, in the units of a scroll event, about a point each), then zeros;
+//   a pointer event: u32 'IDPT', u32 buttons (1 left, 2 right, 4 middle), u32 flags (bit 0:
+//     absolute 0..1 across panel, 0: relative panel pixels), f32 x, f32 y;
+//   a wheel's turn: u32 'IDCR', f32 dy (positive scrolls up/down per device), f32 dx, then
+//     zeros;
 //   a motion sensor's sample: u32 'IDSN', u32 sensor (as 'IDSR'), f32 x, f32 y, f32 z, in
 //     iOS's terms: the device's axes (x to the right, y to the top of the screen, z out of
 //     it), and g (the phone lying face up reads z -1), radians a second (counterclockwise
@@ -129,12 +131,12 @@ void keyboard_leds(unsigned slot, int source, uint32_t mask);
 
 struct Input {
   enum Kind : uint32_t { kTouch, kKey, kDisconnected, kWheel, kSensor, kDeviceMotion, kGamepad, kMouse,
-                         kMouseDevice, kKeyboard, kKeyboardKey, kGamepadDevice, kPadSensor, kPadTouch } kind;
+                         kMouseDevice, kKeyboard, kKeyboardKey, kGamepadDevice, kPadSensor, kPadTouch, kPointer } kind;
   unsigned slot;
   const DeviceInfo* device;  // device inventory, valid for the synchronous sink call
   int source;  // panel connection that owns the contact until lift or disconnect
-  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; sensor: Sensor; gamepad: buttons
-  float x, y, z;  // touch: x, y; wheel: y, how far; sensor: x, y, z
+  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; sensor: Sensor; gamepad: buttons; pointer: buttons, flags
+  float x, y, z;  // touch: x, y; wheel: x, y; pointer: dx, dy; sensor: x, y, z
   float motion[10];  // device motion, gamepad or mouse axes in wire order
   uint64_t time_ns;  // host monotonic clock (0: now)
 };
@@ -166,6 +168,7 @@ struct TorchSession {
   int client = -1;
   int owner_pidfd = -1;
   int32_t watched_pid = 0;
+  bool allow_pidfd = true;  // cleared once the host reports ENOSYS
   uint8_t rec[16] = {};
   size_t have = 0;
   uint32_t sent_cmd_gen = 0;

@@ -21,6 +21,7 @@ final class PanelLink {
     private static final int FRAME = 0x42464449;  // 'IDFB'
     static final int POWER = 0x57504449;  // 'IDPW': also the first thing a server sends
     private static final int TOUCH = 0x43544449;  // 'IDTC'
+    private static final int POINTER = 0x54504449;  // 'IDPT'
     private static final int KEY = 0x594B4449;    // 'IDKY'
     private static final int KEYBOARD = 0x424B4449; // 'IDKB'
     private static final int KEYBOARD_KEY = 0x4b4b4449; // 'IDKK'
@@ -43,12 +44,16 @@ final class PanelLink {
     volatile int panelOrientation = 1;
 
     static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
+    static final int POINTER_ABSOLUTE = 1;
     /** HID usage pages. */
     static final int PAGE_KEYBOARD = 0x07, PAGE_CONSUMER = 0x0C;
     /** HID consumer page usages of the phone's buttons. */
     static final int USAGE_POWER = 0x30, USAGE_VOLUME_UP = 0xE9, USAGE_VOLUME_DOWN = 0xEA;
     /** A watch's Digital Crown, pressed (a phone's Home button). */
     static final int USAGE_HOME = 0x40;
+    // Media keys of the consumer page (HID Usage Tables, 15).
+    static final int USAGE_PLAY = 0xB0, USAGE_PAUSE = 0xB1, USAGE_NEXT = 0xB5, USAGE_PREVIOUS = 0xB6,
+            USAGE_PLAY_PAUSE = 0xCD, USAGE_MUTE = 0xE2;
 
     interface Listener {
         /** A frame: width * height RGBA pixels in `pixels` (valid until the call returns). */
@@ -72,6 +77,7 @@ final class PanelLink {
     private Socket socket;
     private OutputStream output;
     private volatile boolean ringer = true;  // the ring/silent switch: at ring (ringer())
+    private volatile boolean ringerSet;      // true once ringer() has recorded the phone's mode
     final Keyboard keyboard = new Keyboard(this);
     private Thread reader, writer;
 
@@ -128,6 +134,12 @@ final class PanelLink {
         sample(nanos, TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y);
     }
 
+    /** Pointer movement (relative pixels, or normalized 0..1 with POINTER_ABSOLUTE) and button mask. */
+    synchronized void pointer(long nanos, int buttons, int flags, float x, float y) {
+        if (!inputReady) return;
+        sample(nanos, POINTER).putInt(buttons).putInt(flags).putFloat(x).putFloat(y);
+    }
+
     /** A motion sensor's sample (MotionSensors), taken at `nanos` of the monotonic clock. */
     synchronized void sensor(long nanos, int sensor, float x, float y, float z) {
         if (sensor == MotionSensors.ORIENTATION && x >= 1 && x <= 4) panelOrientation = (int) x;
@@ -163,7 +175,9 @@ final class PanelLink {
 
     /** The ring/silent switch's position: at ring, or at silent. Each new server is told it. */
     void ringer(boolean ring) {
+        if (ringerSet && ringer == ring) return;
         ringer = ring;
+        ringerSet = true;
         sendRinger();
     }
 
@@ -224,10 +238,14 @@ final class PanelLink {
         sample(nanos, GAMEPAD_TOUCH).putInt(slot << 24 | contacts).putFloat(x).putFloat(y).putFloat(x2).putFloat(y2);
     }
 
-    /** A wheel's turn (a watch's Digital Crown), in a scroll event's units: positive scrolls down. */
-    synchronized void wheel(float turn) {
+    /** A wheel's turn (a watch's Digital Crown), in a scroll event's units. */
+    void wheel(float turn) {
+        wheel(turn, 0f);
+    }
+
+    synchronized void wheel(float dy, float dx) {
         if (!running || socket == null) return;
-        packet(WHEEL).putFloat(turn).putInt(0).putInt(0).putInt(0);
+        packet(WHEEL).putFloat(dy).putFloat(dx).putInt(0).putInt(0);
     }
 
     synchronized void mouseReport(long nanos, int slot, int buttons, float dx, float dy, float sx, float sy) {
