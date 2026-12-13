@@ -5,6 +5,7 @@ package dev.idroid.panel;
 import android.app.Activity;
 import android.os.Build;
 import android.os.Bundle;
+import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowInsets;
@@ -60,10 +61,27 @@ public final class MainActivity extends Activity {
         all.addView(panel);
         macControls = new MacControls(this, () -> link);
         macExternal = new MacExternalDisplay(this, panel, macControls::setExternalDisplay,
-                macControls::handleKeyEvent);
+                macControls::handleKeyEvent, this::scheduleModifierRelease);
         macControls.setOnExternalToggle(macExternal::toggle);
         all.addView(macControls);
         return all;
+    }
+
+    private final Runnable releaseModifiersIfUnfocused = () -> {
+        if (macControls == null) return;
+        if (!hasWindowFocus() && (macExternal == null || !macExternal.hasWindowFocus())) {
+            macControls.releaseAllModifiers();
+        }
+    };
+
+    private void scheduleModifierRelease() {
+        View decor = getWindow().peekDecorView();
+        if (decor != null) {
+            decor.removeCallbacks(releaseModifiersIfUnfocused);
+            decor.post(releaseModifiersIfUnfocused);
+        } else {
+            releaseModifiersIfUnfocused.run();
+        }
     }
 
     private final Runnable reapplyImmersive = () -> {
@@ -245,6 +263,10 @@ public final class MainActivity extends Activity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
+        if (mac && e.getKeyCode() == KeyEvent.KEYCODE_BACK
+                && (e.isFromSource(InputDevice.SOURCE_MOUSE) || e.isFromSource(InputDevice.SOURCE_TOUCHPAD))) {
+            return true;
+        }
         // Before Android 13 back is a key (from 13 on, onCreate's callback has it), with nothing
         // of the gesture before its end.
         if (e.getKeyCode() == KeyEvent.KEYCODE_BACK) {
@@ -522,8 +544,10 @@ public final class MainActivity extends Activity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        View decor = getWindow().peekDecorView();
         if (hasFocus) GuestClipboard.onPanelFocus(this);
         if (hasFocus) {
+            if (decor != null) decor.removeCallbacks(releaseModifiersIfUnfocused);
             WindowBrightness.apply(this);
             if (pendingQuickActions) {
                 pendingQuickActions = false;
@@ -531,7 +555,7 @@ public final class MainActivity extends Activity {
             }
             applyImmersiveMode();
         } else {
-            View decor = getWindow().peekDecorView();
+            if (macControls != null) scheduleModifierRelease();
             if (decor != null) decor.removeCallbacks(reapplyImmersive);
         }
     }
@@ -688,6 +712,9 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        View decor = getWindow().peekDecorView();
+        if (decor != null) decor.removeCallbacks(releaseModifiersIfUnfocused);
+        if (macControls != null) macControls.releaseAllModifiers();
         if (camera != null) { camera.close(); camera = null; }
         if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);
