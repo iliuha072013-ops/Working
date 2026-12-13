@@ -1393,6 +1393,7 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread)
   for (;;) {
     uint32_t ev = g->events.load(std::memory_order_acquire);
     bool live = false, exiting = false;
+    pid_t wait_host = 0;
     int task = -1;
     int32_t pid = 0;
     pid_t host = 0;
@@ -1419,6 +1420,7 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread)
         if (!host) {
           live = true;
           exiting |= p.exit_reported;
+          if (selector > 0) wait_host = p.host_pid;
           continue;
         }
         pid = p.pid;
@@ -1441,6 +1443,19 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread)
     if (!live) return trap::Sys::fail(d::ECHILD_);
     if (options & WNOHANG) return trap::Sys::ok(0);
     if (guest_signal_has_pending(thread)) return trap::Sys::fail(d::EINTR_);
+    if (wait_host) {
+      // A published, specific child can be waited for directly. Do not
+      // consume its status here. A competing waiter may win, so recheck
+      // the guest PID and collect only under the process lock above.
+      siginfo_t info{};
+      int flags = WEXITED | WNOWAIT;
+      if (options & WUNTRACED) flags |= WSTOPPED;
+      if (waitid(P_PID, static_cast<id_t>(wait_host), &info, flags) < 0) {
+        if (errno == EINTR && guest_signal_has_pending(thread)) return trap::Sys::fail(d::EINTR_);
+        if (errno != EINTR && errno != ECHILD) return trap::Sys::fail(d::err(errno));
+      }
+      continue;
+    }
     // on_exit wakes us just before the host makes the status waitable. There
     // may be no further wake until the observer polls. Retry promptly during
     // that gap, backing off if the child stalls while exiting.
