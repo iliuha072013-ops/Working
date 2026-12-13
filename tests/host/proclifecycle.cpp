@@ -33,6 +33,7 @@ int create_host_thread(pthread_t* th, const pthread_attr_t* attr, void* (*fn)(vo
 }
 
 // These resource kinds are not used here. Fail if a teardown unexpectedly reaches one.
+namespace idroid::fileport { void port_gone(uint64_t) { fatal("unexpected fileport"); } }
 namespace idroid::iosurface { void port_gone(uint32_t) { fatal("unexpected IOSurface"); } }
 namespace idroid::memobj { void port_gone(uint64_t) { fatal("unexpected memory entry"); } }
 namespace idroid::gpu { void event_port_gone(uint64_t) { fatal("unexpected GPU event"); } }

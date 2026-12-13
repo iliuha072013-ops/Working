@@ -580,7 +580,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.remoted":                          true,
 	"com.apple.CSCSupportd":                      true,
 	"com.apple.clocksyncd":                       true,
-	"com.apple.powerd":                           true,
 	"com.apple.AppSSODaemon":                     true,
 	"com.apple.AppSSOAgent.login":                true,
 	"com.apple.timed":                            true,
@@ -779,7 +778,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-3\n"
+const macLaunchdPruneVersion = "mac-4\n"
 
 // applyMacLaunchdPruning prunes System launchd jobs, removes legacy desktop backdrop
 // helper artifacts on upgrade, and writes the prune version stamp only once all writes succeed.
@@ -790,6 +789,9 @@ func applyMacLaunchdPruning(root string) error {
 	if err := pruneMacLaunchd(root); err != nil {
 		return err
 	}
+	if err := disableMacBluetoothAudioPlugin(root); err != nil {
+		return err
+	}
 	if err := removeLegacyMacDesktopBackdrop(root); err != nil {
 		return err
 	}
@@ -798,6 +800,28 @@ func applyMacLaunchdPruning(root string) error {
 		return err
 	}
 	return os.Chmod(stampPath, 0o444)
+}
+
+// disableMacBluetoothAudioPlugin moves BTAudioHALPlugin.driver out of coreaudiod's
+// HAL scan directory because com.apple.bluetoothd is pruned on macOS: otherwise the
+// plugin spins at ~40% CPU and leaks XPC objects retrying bluetoothd with zero backoff.
+func disableMacBluetoothAudioPlugin(root string) error {
+	src := filepath.Join(root, "System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver")
+	if _, err := os.Stat(src); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	dstDir := filepath.Join(root, "System/Library/Audio/Plug-Ins/HAL.disabled")
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		return err
+	}
+	dst := filepath.Join(dstDir, "BTAudioHALPlugin.driver")
+	if err := os.RemoveAll(dst); err != nil {
+		return err
+	}
+	return os.Rename(src, dst)
 }
 
 // refreshMacLaunchd re-runs macOS launchd pruning on an existing root when the offline
@@ -1287,6 +1311,30 @@ func sealMacSystemFiles(root string) error {
 	return nil
 }
 
+// SecurityAgent prefers DefaultDesktop.heic over DefaultBackground.jpg. Decoding
+// the stock aerial can block in VideoToolbox XPC while ImageIO holds a lock
+// needed for the first login frame. Keep both images and set aside only the
+// stock selector when the firmware also supplies the matching JPEG.
+func preferMacLoginJPEG(root string) error {
+	const aerial = "/System/Library/Wallpapers/.default/DefaultAerial"
+	dir := filepath.Join(root, "System/Library/CoreServices")
+	heic := filepath.Join(dir, "DefaultDesktop.heic")
+	if target, _ := os.Readlink(heic); target != aerial+".heic" {
+		return nil
+	}
+	if target, _ := os.Readlink(filepath.Join(dir, "DefaultBackground.jpg")); target != aerial+".jpg" {
+		return nil
+	}
+	if st, err := os.Lstat(filepath.Join(root, aerial+".jpg")); err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
+		return nil
+	}
+	backup := heic + ".idroid-original"
+	if _, err := os.Lstat(backup); !os.IsNotExist(err) {
+		return err
+	}
+	return os.Rename(heic, backup)
+}
+
 // prepareMacOSData initializes a macOS root extracted from an IPSW so it boots directly to the
 // macOS LoginWindow and Aqua desktop for user "darwin" (password "darwin").
 func prepareMacOSData(root string) error {
@@ -1536,6 +1584,10 @@ func prepareMacOSData(root string) error {
 	// CADeviceUseCIF10=false, macOS WindowServer composites into 2-plane 10-bit 'b3a8',
 	// which ikernel's single-plane framebuffer presenter rejects.
 	if err := ensureMacFramebufferPrefs(root); err != nil {
+		return err
+	}
+
+	if err := preferMacLoginJPEG(root); err != nil {
 		return err
 	}
 
