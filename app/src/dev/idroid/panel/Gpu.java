@@ -57,8 +57,6 @@ final class Gpu {
      */
     static final String TURNIP = "libvulkan_freedreno.so";
     private static final String SHIM = "libidroid_vulkan.so";
-    /** What the shim logs when it loaded the driver `--driver` names, not the system's. */
-    private static final String TURNIP_LOADED = "libidroid_vulkan: the driver ";
     /** Beside the root: the driver the last host that took a device had, "turnip" or "system". */
     private static final String DRIVER = "gpu-driver";
 
@@ -99,7 +97,9 @@ final class Gpu {
      * tried once more under the small floor (floor.rs, `small`: ARM's Mali-G78 and Adreno 640 are
      * over that one). A watch's then draws for the apps alone, the window server compositing on
      * the CPU (`--gpu-not backboardd`; the translator refuses the two-plane blends it composites
-     * with); a phone's or a pad's draws the system itself.
+     * with); a phone's or a pad's draws the system itself. The package's Turnip is the driver the
+     * reduced floor is tried with, and no other: a package whose Turnip does not load draws on
+     * the CPU.
      */
     static List<String> start(Context c, File home, PhoneDisplay display) {
         if (!supportsHost()) return Collections.emptyList();
@@ -153,14 +153,6 @@ final class Gpu {
                 Process p = launch(cmd, dir, log, small);
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
-                    // A phone's or a pad's reduced floor is the package's Turnip alone, and
-                    // --driver's shim falls back to the system's driver where Turnip does not
-                    // load: the log says which driver the host took.
-                    if (small && device.ios() && !says(log, from, TURNIP_LOADED)) {
-                        Log.w(TAG, "the GPU's host took the system driver in Turnip's place");
-                        end(p);
-                        continue;
-                    }
                     Log.i(TAG, "the GPU's host is up (" + (turnip ? "Turnip" : "the device's driver")
                             + (small ? (watch ? ", for the apps alone" : ", under the small floor")
                                     : "") + ")");
@@ -214,10 +206,6 @@ final class Gpu {
                 boolean up = listens(p, log, from, SOCKET + "-probe");
                 boolean ended = end(p);
                 if (up) {
-                    if (pass == 1 && device.ios() && !says(log, from, TURNIP_LOADED)) {
-                        Log.w(TAG, "the GPU's host took the system driver in Turnip's place");
-                        continue;
-                    }
                     remember(c, home, turnip);
                     // A watch draws for its apps alone under the small floor; a phone or a pad
                     // draws the system itself there.
@@ -236,9 +224,9 @@ final class Gpu {
      * Whether a second pass's small floor (floor.rs, `small`) is tried with this driver: a
      * watch's with its own driver or the package's Turnip, a phone's or a pad's with the
      * package's Turnip alone (its own driver reports what the floor asks, and it is Turnip on
-     * an Adreno 6xx that does not), and never on macOS. `--driver`'s shim falls back to the
-     * system's driver where Turnip does not load, so a phone's or a pad's pass also needs the
-     * log's word that Turnip loaded ([`TURNIP_LOADED`]).
+     * an Adreno 6xx that does not), and never on macOS. `--driver`'s shim takes no device but
+     * the driver it names (gpu/host/vulkan_shim.c), so a pass that listens there took Turnip
+     * or drew nothing.
      */
     private static boolean smallPass(Device device, boolean turnip) {
         if (device == Device.WATCH) return true;
