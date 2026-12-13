@@ -240,6 +240,22 @@ final class GuestFiles {
         return files;
     }
 
+    // An APK built without the iOS SDK has no bundled files to update.
+    static boolean differs(Context c, String prefix, File installed) throws IOException {
+        try (ZipFile apk = new ZipFile(c.getApplicationInfo().sourceDir)) {
+            for (Enumeration<? extends ZipEntry> all = apk.entries(); all.hasMoreElements(); ) {
+                ZipEntry e = all.nextElement();
+                if (e.isDirectory() || !e.getName().startsWith(prefix)) continue;
+                File file = new File(installed, e.getName().substring(prefix.length()));
+                if (!file.isFile() || file.length() != e.getSize()) return true;
+                try (InputStream in = apk.getInputStream(e)) {
+                    if (!Arrays.equals(readAll(in), readAll(file))) return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static byte[] readAll(InputStream in) throws IOException {
         ByteArrayOutputStream all = new ByteArrayOutputStream();
         byte[] buf = new byte[65536];
