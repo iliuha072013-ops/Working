@@ -85,7 +85,7 @@ struct Proc {
   int32_t status;
   int32_t suspend_count;          // > 0: held before entering guest code
   std::atomic<uint32_t> suspend_seq;
-  std::atomic<uint32_t> spawn_state;  // 0: loading, 1: image ready, 2: failed/exited
+  std::atomic<uint32_t> spawn_state;  // 0: loading, 1: dyld published, 2: failed/exited
   int32_t spawn_err;                  // Darwin errno when spawn_state == 2
   bool spawn_pending;                 // START_SUSPENDED parent exclusively owns slot/reap until commit
   uint32_t execs;                 // EVFILT_PROC: images entered (NOTE_EXEC)
@@ -99,6 +99,9 @@ struct Proc {
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
   uint32_t child_exited;          // nonzero when a child exited (for lock-free SIGCHLD autoreap)
   char container[512];            // sandbox data container path, if containerized
+  uint64_t dyld_info_addr;        // per-task dyld_all_image_infos address (TASK_DYLD_INFO)
+  uint64_t dyld_info_size;        // per-task dyld_all_image_infos size
+  bool dyld_info_finalized;       // true after dyld's one-time SET_DYLD_IMAGES transition
   char pending_container[512];    // issued to this pid, not inherited on fork or spawn
 };
 
@@ -299,6 +302,9 @@ int task_of_pid(int32_t pid) {
   return p && !p->exited ? p->task : -1;
 }
 
+// Replaces this process's guest image with `path_in` and enters dyld. When `notify_exec` is
+// true (execve / POSIX_SPAWN_SETEXEC), NOTE_EXEC is published atomically with the new dyld
+// info so observers never see stale pre-exec or cleared state.
 [[noreturn]] void exec_image_impl(const char* path_in, const char* const* argv_in,
                                   const char* const* envp_in, bool notify_exec) {
   // Copy everything that may live in the old image first.
@@ -317,6 +323,9 @@ int task_of_pid(int32_t pid) {
     shm::Hold h(g->lock);
     snprintf(self().path, sizeof self().path, "%s", path_buf);
     set_comm(self(), path_buf);
+    self().dyld_info_addr = 0;
+    self().dyld_info_size = 0;
+    self().dyld_info_finalized = false;
   }
   {
     // The host thread name shows the guest program in ps/top (15 characters).
@@ -379,8 +388,13 @@ int task_of_pid(int32_t pid) {
     shm::futex_wake_all(&self().spawn_state);
     fatal("cannot load dyld: errno %d", e);
   }
+  // Single publication point: make standalone dyld's __all_image_info (and NOTE_EXEC for
+  // execve/SETEXEC) visible before waking a START_SUSPENDED parent or entering guest code.
   {
     shm::Hold h(g->lock);
+    self().dyld_info_addr = dyld.all_image_info_addr;
+    self().dyld_info_size = dyld.all_image_info_size;
+    self().dyld_info_finalized = false;
     if (notify_exec) self().execs++;
     self().spawn_state.store(1, std::memory_order_release);
   }
@@ -901,7 +915,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     start_reaper();
     Proc& child = g->procs[pslot];
     if (flags & 0x80) {
-      // START_SUSPENDED: wait until the child maps its image and dyld (or fails)
+      // START_SUSPENDED: wait until the child maps dyld and publishes TASK_DYLD_INFO (or fails)
       // so the caller can inspect the suspended child immediately on return (XNU kern_exec.c).
       // While spawn_pending is true, wait4 and poll_children never reap this child, so this
       // parent is the sole owner of its wait status, Proc slot, and IPC task cleanup.
@@ -1057,6 +1071,9 @@ trap::Sys fork() {
     p.asid = self().asid ? self().asid : 100000;
     p.sandboxed = self().sandboxed;
     memcpy(p.container, self().container, sizeof p.container);
+    p.dyld_info_addr = self().dyld_info_addr;
+    p.dyld_info_size = self().dyld_info_size;
+    p.dyld_info_finalized = self().dyld_info_finalized;
     p.task = slot;
     snprintf(p.path, sizeof p.path, "%s", self().path);
     memcpy(p.comm, self().comm, sizeof p.comm);
@@ -1541,6 +1558,27 @@ bool path_of(int32_t pid, char* out, size_t cap) {
   Proc* p = by_pid(pid);
   if (!p) return false;
   if (out && cap) snprintf(out, cap, "%s", p->path);
+  return true;
+}
+
+bool update_dyld_info(uint64_t addr, uint64_t size) {
+  shm::Hold h(g->lock);
+  // XNU osfmk/kern/task.c: allow transitioning once from a non-zero initial record
+  // (standalone dyld mapped at exec) to a new non-zero record (in-cache dyld), then
+  // finalize and reject subsequent overwrites with EINVAL.
+  if (self().dyld_info_finalized) return false;
+  if (self().dyld_info_addr != 0 && addr != 0) self().dyld_info_finalized = true;
+  self().dyld_info_addr = addr;
+  self().dyld_info_size = size;
+  return true;
+}
+
+bool dyld_info_of_pid(int32_t pid, uint64_t* addr, uint64_t* size) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited || p->task_gone) return false;
+  if (addr) *addr = p->dyld_info_addr;
+  if (size) *size = p->dyld_info_size;
   return true;
 }
 

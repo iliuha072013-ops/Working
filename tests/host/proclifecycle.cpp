@@ -10,6 +10,7 @@
 
 #include "../../kernel/proc.cpp"
 #include "../../kernel/ipc.cpp"
+#include "../../kernel/mig.cpp"
 
 // No guest signal-entry wrapper is needed by these native host threads.
 namespace idroid {
@@ -307,6 +308,32 @@ void background_and_orphan_cleanup() {
   refs(baseline_refs);
   puts("ok asynchronous cleanup without wait/kqueue and orphan adoption");
 }
+
+void dyld_record() {
+  auto& self = p::g->procs[0];
+  self.dyld_info_addr = 0x104001000;
+  self.dyld_info_size = 128;
+  self.dyld_info_finalized = false;
+  for (uint32_t cap = 0; cap <= 6; ++cap) {
+    int32_t out[8];
+    for (auto& v : out) v = 0x12345678;
+    uint32_t n = idroid::mig::task_info(1, 17, out, cap);
+    check(n == (cap < 4 ? 0 : cap == 4 ? 4 : 5), "dyld legacy/full count");
+    check(out[cap] == 0x12345678, "dyld reply stays within capacity");
+    if (n >= 4) {
+      uint64_t addr, size;
+      memcpy(&addr, out, 8); memcpy(&size, out + 2, 8);
+      check(addr == self.dyld_info_addr && size == 128, "dyld address and size serialized");
+      if (n == 5) check(out[4] == 1, "64-bit dyld format");
+    }
+  }
+  check(p::update_dyld_info(0x180001000, 256), "standalone to in-cache dyld transition");
+  check(!p::update_dyld_info(0x180002000, 512), "finalized dyld record cannot be overwritten");
+  uint64_t addr, size;
+  check(p::dyld_info_of_pid(1, &addr, &size) && addr == 0x180001000 && size == 256, "record preserved");
+  check(!p::dyld_info_of_pid(999999, &addr, &size), "unknown dyld task rejected");
+  puts("ok dyld reply capacity, legacy/full ABI and update finalization");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -328,6 +355,7 @@ int main(int argc, char** argv) {
   }
   if (!strcmp(group, "all") || !strcmp(group, "exit"))
     for (int i = 0; i < 8; ++i) killed_after_exit_report();
+  if (!strcmp(group, "all") || !strcmp(group, "dyld")) dyld_record();
   if (!strcmp(group, "all") || !strcmp(group, "reap")) background_and_orphan_cleanup();
   puts("done");
 }
