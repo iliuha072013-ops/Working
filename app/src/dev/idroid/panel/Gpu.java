@@ -57,6 +57,8 @@ final class Gpu {
      */
     static final String TURNIP = "libvulkan_freedreno.so";
     private static final String SHIM = "libidroid_vulkan.so";
+    /** What the shim logs when it loaded the driver `--driver` names, not the system's. */
+    private static final String TURNIP_LOADED = "libidroid_vulkan: the driver ";
     /** Beside the root: the driver the last host that took a device had, "turnip" or "system". */
     private static final String DRIVER = "gpu-driver";
 
@@ -91,11 +93,13 @@ final class Gpu {
      * where there is no host to start (a package built without it, a file `no-gpu` beside
      * the root, a GPU the library does not take): iOS then draws on the CPU. The driver the
      * last boot's host had is tried first, then the other, where the package carries Turnip.
-     * A watch's system asks less of a GPU than a phone's: where no driver's device is over
-     * metal2vulkan's floor, its host is tried once more under the small floor (floor.rs,
-     * `small`: ARM's Mali-G78 is over that one), and then draws for the apps alone, the window
-     * server compositing on the CPU (`--gpu-not backboardd`; the translator refuses the
-     * two-plane blends it composites with).
+     * A GPU the floor refuses for what it leaves optional — a watch's, and a phone's or a pad's
+     * whose driver reports no 16-bit values in buffers (Turnip on Qualcomm's Adreno 640 and
+     * below, docs/gpu/): where no driver's device is over metal2vulkan's floor, the host is
+     * tried once more under the small floor (floor.rs, `small`: ARM's Mali-G78 and Adreno 640 are
+     * over that one). A watch's then draws for the apps alone, the window server compositing on
+     * the CPU (`--gpu-not backboardd`; the translator refuses the two-plane blends it composites
+     * with); a phone's or a pad's draws the system itself.
      */
     static List<String> start(Context c, File home, PhoneDisplay display) {
         if (!supportsHost()) return Collections.emptyList();
@@ -117,9 +121,10 @@ final class Gpu {
             log.delete();
             boolean watch = device == Device.WATCH;
             boolean stuck = false;
-            for (int pass = 0; pass < (watch ? 2 : 1) && !stuck; pass++)
+            for (int pass = 0; pass < 2 && !stuck; pass++)
             for (boolean turnip : order) {
                 boolean small = pass == 1;
+                if (small && !smallPass(device, turnip)) continue;
                 // The frames go to this app's window through the relay the package carries for a
                 // host of another user (the development boot's): for this one it only connects.
                 // For debugging, a file gpu-host.args beside the root, one argument a line: the
@@ -148,11 +153,20 @@ final class Gpu {
                 Process p = launch(cmd, dir, log, small);
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
+                    // A phone's or a pad's reduced floor is the package's Turnip alone, and
+                    // --driver's shim falls back to the system's driver where Turnip does not
+                    // load: the log says which driver the host took.
+                    if (small && device.ios() && !says(log, from, TURNIP_LOADED)) {
+                        Log.w(TAG, "the GPU's host took the system driver in Turnip's place");
+                        end(p);
+                        continue;
+                    }
                     Log.i(TAG, "the GPU's host is up (" + (turnip ? "Turnip" : "the device's driver")
-                            + (small ? ", for the apps alone" : "") + ")");
+                            + (small ? (watch ? ", for the apps alone" : ", under the small floor")
+                                    : "") + ")");
                     remember(c, home, turnip);
                     List<String> o = options(c, home);
-                    if (small) Collections.addAll(o, "--gpu-not", "backboardd");
+                    if (small && watch) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;
                 }
                 boolean ended = end(p);
@@ -185,10 +199,12 @@ final class Gpu {
         new File(dir, "tmp").mkdirs();
         log.delete();
         try {
-            boolean watch = Device.current(c) == Device.WATCH;
+            Device device = Device.current(c);
+            boolean watch = device == Device.WATCH;
             boolean stuck = false;
-            for (int pass = 0; pass < (watch ? 2 : 1) && !stuck; pass++)
+            for (int pass = 0; pass < 2 && !stuck; pass++)
             for (boolean turnip : drivers(c, null)) {
+                if (pass == 1 && !smallPass(device, turnip)) continue;
                 List<String> cmd = new ArrayList<>();
                 cmd.add(host.getPath());
                 cmd.addAll(driver(c, turnip));
@@ -198,8 +214,14 @@ final class Gpu {
                 boolean up = listens(p, log, from, SOCKET + "-probe");
                 boolean ended = end(p);
                 if (up) {
+                    if (pass == 1 && device.ios() && !says(log, from, TURNIP_LOADED)) {
+                        Log.w(TAG, "the GPU's host took the system driver in Turnip's place");
+                        continue;
+                    }
                     remember(c, home, turnip);
-                    return pass == 1 ? Probe.APPS : Probe.YES;
+                    // A watch draws for its apps alone under the small floor; a phone or a pad
+                    // draws the system itself there.
+                    return pass == 1 && watch ? Probe.APPS : Probe.YES;
                 }
                 if (!ended) { stuck = true; break; }
             }
@@ -208,6 +230,19 @@ final class Gpu {
             Log.w(TAG, "the GPU's host did not start", e);
         }
         return Probe.REFUSED;
+    }
+
+    /**
+     * Whether a second pass's small floor (floor.rs, `small`) is tried with this driver: a
+     * watch's with its own driver or the package's Turnip, a phone's or a pad's with the
+     * package's Turnip alone (its own driver reports what the floor asks, and it is Turnip on
+     * an Adreno 6xx that does not), and never on macOS. `--driver`'s shim falls back to the
+     * system's driver where Turnip does not load, so a phone's or a pad's pass also needs the
+     * log's word that Turnip loaded ([`TURNIP_LOADED`]).
+     */
+    private static boolean smallPass(Device device, boolean turnip) {
+        if (device == Device.WATCH) return true;
+        return device.ios() && turnip;
     }
 
     /**
